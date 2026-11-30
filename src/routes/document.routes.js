@@ -28,6 +28,7 @@ import {
   searchAndListDocumentsAlphabetical,
   archiveDocument,
   listArchivedDocuments,
+  upsertDocumentContact,
 } from '../controllers/document.controller.js';
 import {
   createReplica,
@@ -94,6 +95,7 @@ router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments
 router.get('/preserved', checkPermission('canViewMyFiles'), listArchivedDocuments);
 router.get('/forward/pending-receipt', getPendingReceiptForwards);
 router.get('/:id', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentById);
+router.put('/:id/contact', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), upsertDocumentContact);
 router.get('/:id/logs', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentLogs);
 router.post('/:id/logs', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), createDocumentLog);
 

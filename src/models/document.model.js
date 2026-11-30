@@ -45,6 +45,55 @@ const documentSchema = new mongoose.Schema(
       },
     ],
 
+    // 1.5 Correspondence & Classification Metadata
+    language: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    formsOfCommunication: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    deliveryMode: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    mode: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    number: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    senderType: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    vip: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    mainCategory: {
+      type: String,
+      trim: true,
+      default: '',
+      index: true,
+    },
+    subCategory: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+
     // 2. Document Page Count (Total sum of all attached DocumentFile page numbers)
     pageNumber: {
       type: Number,
@@ -174,6 +223,12 @@ documentSchema.virtual('fileDate').get(function () {
 });
 documentSchema.virtual('targetAudience').get(function () {
   return this.accessControl;
+});
+documentSchema.virtual('contactDetails', {
+  ref: 'DocumentContact',
+  localField: '_id',
+  foreignField: 'documentId',
+  justOne: true,
 });
 
 // Indexes for fast searching and multi-attribute filtering

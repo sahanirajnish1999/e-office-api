@@ -4759,3 +4759,411 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     UserTimelineSummary.findOne = origSumFindOne;
   });
 });
+
+describe('Document Correspondence Metadata & DocumentContact Model', () => {
+  it('defines communication metadata fields on Document and isolates contact fields into DocumentContact with only documentId ref', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentContact } = await import('../src/models/document.contact.model.js');
+
+    const docPaths = Object.keys(Document.schema.paths);
+    for (const field of [
+      'language',
+      'formsOfCommunication',
+      'deliveryMode',
+      'mode',
+      'number',
+      'senderType',
+      'vip',
+      'mainCategory',
+      'subCategory',
+    ]) {
+      assert.ok(docPaths.includes(field), `Document schema must include '${field}'`);
+    }
+
+    const contactPaths = Object.keys(DocumentContact.schema.paths);
+    for (const field of [
+      'documentId',
+      'designationOrName',
+      'organization',
+      'mobile',
+      'email',
+      'address',
+      'country',
+      'state',
+      'city',
+      'pincode',
+      'landline',
+    ]) {
+      assert.ok(contactPaths.includes(field), `DocumentContact schema must include '${field}'`);
+    }
+    assert.strictEqual(DocumentContact.schema.paths.userId, undefined);
+    assert.strictEqual(DocumentContact.schema.paths.departmentId, undefined);
+  });
+
+  it('saves Document metadata + DocumentContact on createDocument, validates mobile/email, and supports upsertDocumentContact', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentContact } = await import('../src/models/document.contact.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentLog } = await import('../src/models/document.log.model.js');
+    const { createDocument, upsertDocumentContact } = await import(
+      '../src/controllers/document.controller.js'
+    );
+
+    const origDeptFindById = Department.findById;
+    const origDocFindOne = Document.findOne;
+    const origDocCreate = Document.create;
+    const origContactCreate = DocumentContact.create;
+    const origContactFindOneAndUpdate = DocumentContact.findOneAndUpdate;
+    const origPermInsertMany = DocumentPermission.insertMany;
+    const origLogCreate = DocumentLog.create;
+
+    let savedDoc = null;
+    let savedContact = null;
+
+    Department.findById = async () => ({
+      _id: '650c1f1e1f1e1f1e1f1e2001',
+      name: 'Civil Engineering',
+      code: 'CIVIL',
+    });
+    Document.findOne = async () => null;
+    Document.create = async (data) => {
+      savedDoc = { ...data, toObject: () => ({ ...data }) };
+      return savedDoc;
+    };
+    DocumentContact.create = async (data) => {
+      savedContact = { _id: '650c1f1e1f1e1f1e1f1e8881', ...data };
+      return savedContact;
+    };
+    DocumentContact.findOneAndUpdate = async (query, update) => {
+      savedContact = { _id: '650c1f1e1f1e1f1e1f1e8881', ...query, ...update.$set };
+      return savedContact;
+    };
+    DocumentPermission.insertMany = async () => [];
+    DocumentLog.create = async (d) => d;
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    // 1. Reject invalid contact mobile
+    await createDocument(
+      {
+        body: {
+          fileNumber: 'MOR/CIVIL/2026/F-777',
+          title: 'Test Dispatch',
+          subject: 'Subject',
+          registrationDate: '2026-11-30',
+          departmentId: '650c1f1e1f1e1f1e1f1e2001',
+          contactDetails: { mobile: '123' },
+        },
+        user: { id: '650c1f1e1f1e1f1e1f1e1001', role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    // 2. Create document with all correspondence metadata + contactDetails
+    await createDocument(
+      {
+        body: {
+          fileNumber: 'MOR/CIVIL/2026/F-778',
+          title: 'Track Letter',
+          subject: 'Gauge conversion proposal',
+          registrationDate: '2026-11-30',
+          departmentId: '650c1f1e1f1e1f1e1f1e2001',
+          language: 'English',
+          formsOfCommunication: 'DO Letter',
+          deliveryMode: 'Speed Post',
+          mode: 'Physical',
+          number: 'COMM-991',
+          senderType: 'Ministry',
+          vip: 'Minister',
+          mainCategory: 'Infrastructure',
+          subCategory: 'Tracks',
+          contactDetails: JSON.stringify({
+            designationOrName: 'Joint Secretary',
+            organization: 'Ministry of Railways',
+            mobile: '98765-43210',
+            email: 'JS.RAIL@GOV.IN',
+            address: 'Rail Bhavan',
+            country: 'India',
+            state: 'Delhi',
+            city: 'New Delhi',
+            pincode: '110001',
+            landline: '011-23389155',
+          }),
+        },
+        user: { id: '650c1f1e1f1e1f1e1f1e1001', role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(savedDoc.language, 'English');
+    assert.deepStrictEqual(savedDoc.formsOfCommunication, ['DO Letter']);
+    assert.strictEqual(savedDoc.deliveryMode, 'Speed Post');
+    assert.strictEqual(savedDoc.mode, 'Physical');
+    assert.strictEqual(savedDoc.number, 'COMM-991');
+    assert.strictEqual(savedDoc.senderType, 'Ministry');
+    assert.strictEqual(savedDoc.vip, 'Minister');
+    assert.strictEqual(savedDoc.mainCategory, 'Infrastructure');
+    assert.strictEqual(savedDoc.subCategory, 'Tracks');
+    assert.strictEqual(responseData.data.contactDetails.documentId, savedDoc._id);
+    assert.strictEqual(responseData.data.contactDetails.mobile, '9876543210');
+    assert.strictEqual(responseData.data.contactDetails.email, 'js.rail@gov.in');
+    assert.strictEqual(responseData.data.contactDetails.pincode, '110001');
+
+    // 3. Upsert contact details directly
+    await upsertDocumentContact(
+      {
+        params: { id: savedDoc._id },
+        body: { city: 'Mumbai', pincode: '400001', mobile: '+91 9876543210' },
+        document: savedDoc,
+        user: { id: '650c1f1e1f1e1f1e1f1e1001', role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.city, 'Mumbai');
+    assert.strictEqual(responseData.data.pincode, '400001');
+    assert.strictEqual(responseData.data.mobile, '+919876543210');
+
+    // Restore stubs
+    Department.findById = origDeptFindById;
+    Document.findOne = origDocFindOne;
+    Document.create = origDocCreate;
+    DocumentContact.create = origContactCreate;
+    DocumentContact.findOneAndUpdate = origContactFindOneAndUpdate;
+    DocumentPermission.insertMany = origPermInsertMany;
+    DocumentLog.create = origLogCreate;
+  });
+});
+
+describe('Dynamic Document Dropdown Options (DocumentOption)', () => {
+  it('supports Super Admin create, bulk create, grouped read, update, cascade-guarded delete, and validation', async () => {
+    const { DocumentOption, DOCUMENT_OPTION_TYPES, toKebabCase } = await import(
+      '../src/models/document.option.model.js'
+    );
+    assert.strictEqual(toKebabCase('Meeting Notice'), 'meeting-notice');
+    assert.strictEqual(toKebabCase('DO Letter'), 'do-letter');
+    assert.strictEqual(toKebabCase('Track_Modernization / Phase 2'), 'track-modernization-phase-2');
+    const {
+      getPublicDocumentOptions,
+      getDocumentOptions,
+      createDocumentOptions,
+      updateDocumentOption,
+      deleteDocumentOption,
+    } = await import('../src/controllers/document.option.controller.js');
+    const { validateDynamicDocumentOptions } = await import(
+      '../src/controllers/document.controller.js'
+    );
+
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('forms_of_communication'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('language'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('delivery_mode'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('sender_type'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('vip'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('main_category'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('sub_category'));
+
+    const origFind = DocumentOption.find;
+    const origFindOne = DocumentOption.findOne;
+    const origFindById = DocumentOption.findById;
+    const origCreate = DocumentOption.create;
+    const origCount = DocumentOption.countDocuments;
+    const origDeleteMany = DocumentOption.deleteMany;
+    const origFindByIdAndDelete = DocumentOption.findByIdAndDelete;
+
+    let seq = 1;
+    const store = [];
+
+    DocumentOption.findOne = async (q) => {
+      return (
+        store.find((item) => {
+          if (q._id?.$ne && item._id === q._id.$ne) return false;
+          if (q.optionType && item.optionType !== q.optionType) return false;
+          if (q.value && item.value !== q.value) return false;
+          if (q.parentId !== undefined && String(item.parentId) !== String(q.parentId)) return false;
+          return true;
+        }) || null
+      );
+    };
+
+    DocumentOption.findById = async (id) => store.find((i) => i._id === id) || null;
+
+    DocumentOption.create = async (data) => {
+      const doc = {
+        _id: `650c1f1e1f1e1f1e1f1ea00${seq++}`,
+        ...data,
+        save: async function () {
+          return this;
+        },
+      };
+      store.push(doc);
+      return doc;
+    };
+
+    DocumentOption.find = (filter = {}) => {
+      const matched = store.filter((item) => {
+        if (filter.isActive !== undefined && item.isActive !== filter.isActive) return false;
+        if (filter.optionType) {
+          if (filter.optionType.$in && !filter.optionType.$in.includes(item.optionType)) return false;
+          if (typeof filter.optionType === 'string' && item.optionType !== filter.optionType) return false;
+        }
+        return true;
+      });
+      return {
+        select: () => ({
+          lean: async () => matched,
+          sort: () => ({
+            lean: async () => matched,
+          }),
+        }),
+        populate: () => ({
+          sort: () => ({
+            lean: async () => matched,
+          }),
+        }),
+      };
+    };
+
+    DocumentOption.countDocuments = async (q) =>
+      store.filter((i) => String(i.parentId) === String(q.parentId)).length;
+
+    DocumentOption.deleteMany = async (q) => {
+      for (let i = store.length - 1; i >= 0; i--) {
+        if (String(store[i].parentId) === String(q.parentId)) store.splice(i, 1);
+      }
+    };
+
+    DocumentOption.findByIdAndDelete = async (id) => {
+      const idx = store.findIndex((i) => i._id === id);
+      if (idx >= 0) store.splice(idx, 1);
+    };
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+    const superAdmin = { _id: '650c1f1e1f1e1f1e1f1e0001', role: 'super_admin' };
+
+    // 1. Bulk create Forms of Communications (multiple options)
+    await createDocumentOptions(
+      {
+        body: { optionType: 'forms_of_communication', options: ['Letter', 'Email', 'DO Letter'] },
+        user: superAdmin,
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.length, 3);
+
+    // 2. Create Main Category and linked Sub Category
+    await createDocumentOptions(
+      { body: { optionType: 'main_category', label: 'Infrastructure' }, user: superAdmin },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    const mainCatId = responseData.data._id;
+
+    await createDocumentOptions(
+      {
+        body: { optionType: 'sub_category', label: 'Track Modernization', parentId: mainCatId },
+        user: superAdmin,
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    const subCatId = responseData.data._id;
+
+    // 3. Read public lean options (no auth, kebab-case values, no unnecessary fields) & grouped admin options
+    await getPublicDocumentOptions({ query: {} }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.supportedTypes, undefined);
+    assert.strictEqual(responseData.data.forms_of_communication.length, 3);
+    assert.strictEqual(responseData.data.forms_of_communication[2].value, 'do-letter');
+    assert.strictEqual(responseData.data.sub_category[0].value, 'track-modernization');
+    assert.strictEqual(responseData.data.forms_of_communication[0].optionType, undefined);
+    assert.strictEqual(responseData.data.forms_of_communication[0].createdBy, undefined);
+    assert.strictEqual(responseData.data.forms_of_communication[0].isActive, undefined);
+
+    await getPublicDocumentOptions({ query: { optionType: 'forms_of_communication' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(Array.isArray(responseData.data), true);
+    assert.strictEqual(responseData.data.length, 3);
+
+    await getDocumentOptions({ query: {}, user: superAdmin }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.forms_of_communication.length, 3);
+    assert.strictEqual(responseData.data.sub_category.length, 1);
+
+    // 4. Update option and check kebab-case value auto-updates
+    await updateDocumentOption(
+      { params: { id: subCatId }, body: { label: 'Meeting Notice' }, user: superAdmin },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.label, 'Meeting Notice');
+    assert.strictEqual(responseData.data.value, 'meeting-notice');
+
+    // 5. Dynamic document validation accepts both kebab-case value ('do-letter') and label ('Letter')
+    const validErr = await validateDynamicDocumentOptions(
+      { formsOfCommunication: ['Letter', 'do-letter'], mainCategory: 'infrastructure' },
+      true
+    );
+    assert.strictEqual(validErr, null);
+
+    const invalidErr = await validateDynamicDocumentOptions(
+      { formsOfCommunication: ['UnknownMode'] },
+      true
+    );
+    assert.ok(invalidErr && invalidErr.includes('forms_of_communication'));
+
+    // 6. Block deleting main_category while children exist, then cascade delete
+    await deleteDocumentOption({ params: { id: mainCatId }, query: {}, user: superAdmin }, mockRes, () => {});
+    assert.strictEqual(statusCode, 400);
+
+    await deleteDocumentOption(
+      { params: { id: mainCatId }, query: { cascade: 'true' }, user: superAdmin },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(store.some((i) => i._id === subCatId), false);
+
+    DocumentOption.find = origFind;
+    DocumentOption.findOne = origFindOne;
+    DocumentOption.findById = origFindById;
+    DocumentOption.create = origCreate;
+    DocumentOption.countDocuments = origCount;
+    DocumentOption.deleteMany = origDeleteMany;
+    DocumentOption.findByIdAndDelete = origFindByIdAndDelete;
+  });
+});

@@ -10,6 +10,8 @@ import { DocumentSticky } from '../models/document.sticky.model.js';
 import { DocumentSignature } from '../models/document.signature.model.js';
 import { DocumentRemark } from '../models/document.remark.model.js';
 import { DocumentFile } from '../models/document.file.model.js';
+import { DocumentContact } from '../models/document.contact.model.js';
+import { DocumentOption, toKebabCase } from '../models/document.option.model.js';
 import { DocumentReplica } from '../models/document.replica.model.js';
 import { VirtualStickyNote } from '../models/virtual.sticky.model.js';
 import { User } from '../models/user.model.js';
@@ -18,8 +20,139 @@ import { Notification } from '../models/notification.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
-import { isValidObjectId } from '../utils/validator.util.js';
+import {
+  isValidObjectId,
+  isValidEmail,
+  normalizeEmail,
+  isValidPhone,
+  normalizePhone,
+} from '../utils/validator.util.js';
 import { generateNextFileNumber } from '../utils/document.util.js';
+
+const parseAndValidateContactDetails = (body = {}) => {
+  let rawContact = body.contactDetails;
+  if (typeof rawContact === 'string' && rawContact.trim()) {
+    try {
+      rawContact = JSON.parse(rawContact);
+    } catch {
+      return { errorMessage: 'Invalid JSON format in contactDetails' };
+    }
+  }
+
+  const src = rawContact && typeof rawContact === 'object' ? rawContact : body;
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (src[k] !== undefined && src[k] !== null && String(src[k]).trim() !== '') {
+        return String(src[k]).trim();
+      }
+    }
+    return '';
+  };
+
+  const contactPayload = {
+    designationOrName: pick('designationOrName', 'designation', 'contactName'),
+    organization: pick('organization', 'organisation'),
+    mobile: normalizePhone(pick('mobile', 'mobileNumber')),
+    email: normalizeEmail(pick('email', 'contactEmail')),
+    address: pick('address'),
+    country: pick('country'),
+    state: pick('state'),
+    city: pick('city'),
+    pincode: pick('pincode', 'pinCode'),
+    landline: pick('landline', 'landlineNumber'),
+  };
+
+  if (contactPayload.mobile && !isValidPhone(contactPayload.mobile)) {
+    return {
+      errorMessage:
+        'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+    };
+  }
+
+  if (contactPayload.email && !isValidEmail(contactPayload.email)) {
+    return { errorMessage: 'Please provide a valid contact email address' };
+  }
+
+  const hasContactData = Object.values(contactPayload).some((v) => v !== '');
+  return { hasContactData, contactPayload };
+};
+
+const parseStringArray = (raw) => {
+  if (!raw) return [];
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        items = Array.isArray(parsed) ? parsed : [trimmed];
+      } catch {
+        items = trimmed.split(',');
+      }
+    } else if (trimmed.includes(',')) {
+      items = trimmed.split(',');
+    } else {
+      items = [trimmed];
+    }
+  }
+  return [...new Set(items.map((v) => String(v || '').trim()).filter(Boolean))];
+};
+
+export const validateDynamicDocumentOptions = async (fieldValues = {}, forceCheck = false) => {
+  if (!forceCheck && mongoose.connection?.readyState !== 1) {
+    return null;
+  }
+
+  const pairs = [
+    ['forms_of_communication', fieldValues.formsOfCommunication],
+    ['language', fieldValues.language ? [fieldValues.language] : []],
+    ['delivery_mode', fieldValues.deliveryMode ? [fieldValues.deliveryMode] : []],
+    ['mode', fieldValues.mode ? [fieldValues.mode] : []],
+    ['sender_type', fieldValues.senderType ? [fieldValues.senderType] : []],
+    ['vip', fieldValues.vip ? [fieldValues.vip] : []],
+    ['main_category', fieldValues.mainCategory ? [fieldValues.mainCategory] : []],
+    ['sub_category', fieldValues.subCategory ? [fieldValues.subCategory] : []],
+  ].filter(([, vals]) => vals.length > 0);
+
+  if (pairs.length === 0) return null;
+
+  const optionTypesToCheck = pairs.map(([t]) => t);
+  const activeOptions = await DocumentOption.find({
+    optionType: { $in: optionTypesToCheck },
+    isActive: true,
+  })
+    .select('optionType label value')
+    .lean();
+
+  if (!activeOptions || activeOptions.length === 0) return null;
+
+  const allowedByType = new Map();
+  for (const opt of activeOptions) {
+    if (!allowedByType.has(opt.optionType)) {
+      allowedByType.set(opt.optionType, new Set());
+    }
+    allowedByType.get(opt.optionType).add(opt.label.toLowerCase());
+    allowedByType.get(opt.optionType).add(opt.value.toLowerCase());
+  }
+
+  for (const [optType, submittedValues] of pairs) {
+    const allowedSet = allowedByType.get(optType);
+    // Only enforce dynamic list when Super Admin has configured active options for that type
+    if (!allowedSet || allowedSet.size === 0) continue;
+
+    for (const val of submittedValues) {
+      const lower = val.toLowerCase();
+      if (!allowedSet.has(lower) && !allowedSet.has(toKebabCase(val))) {
+        return `Invalid value '${val}' for ${optType}. Choose from configured active options.`;
+      }
+    }
+  }
+
+  return null;
+};
 
 /**
  * 1. Upload & Create Document
@@ -60,6 +193,20 @@ export const createDocument = async (req, res, next) => {
       logoFileName,
       pageNumber,
       filePageNumber,
+      language,
+      formsOfCommunication,
+      forms_of_communication,
+      deliveryMode,
+      delivery_mode,
+      mode,
+      number,
+      senderType,
+      sender_type,
+      vip,
+      mainCategory,
+      main_category,
+      subCategory,
+      sub_category,
     } = req.body;
 
     const finalPageNumber = parseInt(pageNumber || filePageNumber || 1, 10) || 1;
@@ -101,6 +248,15 @@ export const createDocument = async (req, res, next) => {
       });
     }
 
+    const { hasContactData, contactPayload, errorMessage: contactError } =
+      parseAndValidateContactDetails(req.body);
+    if (contactError) {
+      return res.status(400).json({
+        success: false,
+        message: contactError,
+      });
+    }
+
     // Determine target department (resolved early so dept.code is available for file number generation)
     let targetDeptId = departmentId;
     if (req.user.role === 'department_admin') {
@@ -137,18 +293,34 @@ export const createDocument = async (req, res, next) => {
       });
     }
 
-    // Parse highlights if sent as JSON string or comma-separated string
-    let parsedHighlights = [];
-    if (highlights) {
-      if (typeof highlights === 'string') {
-        try {
-          parsedHighlights = JSON.parse(highlights);
-        } catch {
-          parsedHighlights = highlights.split(',').map((h) => h.trim());
-        }
-      } else if (Array.isArray(highlights)) {
-        parsedHighlights = highlights;
-      }
+    // Parse highlights and formsOfCommunication (supports JSON array, comma-separated, or array)
+    const parsedHighlights = parseStringArray(highlights);
+    const parsedFormsOfCommunication = parseStringArray(
+      formsOfCommunication !== undefined ? formsOfCommunication : forms_of_communication
+    );
+    const cleanLanguage = String(language || '').trim();
+    const cleanDeliveryMode = String(deliveryMode || delivery_mode || '').trim();
+    const cleanMode = String(mode || '').trim();
+    const cleanSenderType = String(senderType || sender_type || '').trim();
+    const cleanVip = String(vip ?? '').trim();
+    const cleanMainCategory = String(mainCategory || main_category || '').trim();
+    const cleanSubCategory = String(subCategory || sub_category || '').trim();
+
+    const optionValidationError = await validateDynamicDocumentOptions({
+      formsOfCommunication: parsedFormsOfCommunication,
+      language: cleanLanguage,
+      deliveryMode: cleanDeliveryMode,
+      mode: cleanMode,
+      senderType: cleanSenderType,
+      vip: cleanVip,
+      mainCategory: cleanMainCategory,
+      subCategory: cleanSubCategory,
+    });
+    if (optionValidationError) {
+      return res.status(400).json({
+        success: false,
+        message: optionValidationError,
+      });
     }
 
     // Parse allowedUsers if sent as string
@@ -232,6 +404,15 @@ export const createDocument = async (req, res, next) => {
       accessControl: chosenAccess,
       registrationDate: new Date(finalRegistrationDate),
       highlights: parsedHighlights,
+      language: cleanLanguage,
+      formsOfCommunication: parsedFormsOfCommunication,
+      deliveryMode: cleanDeliveryMode,
+      mode: cleanMode,
+      number: String(number || '').trim(),
+      senderType: cleanSenderType,
+      vip: cleanVip,
+      mainCategory: cleanMainCategory,
+      subCategory: cleanSubCategory,
       pageNumber: totalDocPages,
       logoFileName: finalLogoFileName,
       logoUrl,
@@ -308,6 +489,14 @@ export const createDocument = async (req, res, next) => {
 
     const responseData = document.toObject ? document.toObject() : { ...document._doc };
     responseData.files = createdDocumentFiles;
+
+    if (hasContactData) {
+      const createdContact = await DocumentContact.create({
+        documentId: document._id,
+        ...contactPayload,
+      });
+      responseData.contactDetails = createdContact;
+    }
 
     res.status(201).json({
       success: true,
@@ -793,6 +982,18 @@ export const getDocumentById = async (req, res, next) => {
         },
       },
 
+      // 8.5 Join Attached Contact Details (1-to-1 via documentId)
+      {
+        $lookup: {
+          from: 'documentcontacts',
+          localField: '_id',
+          foreignField: 'documentId',
+          pipeline: [{ $project: { __v: 0 } }],
+          as: 'contactDetails',
+        },
+      },
+      { $unwind: { path: '$contactDetails', preserveNullAndEmptyArrays: true } },
+
       // 9. Add Virtual Aliases & clean ID for full backward compatibility
       {
         $addFields: {
@@ -802,6 +1003,7 @@ export const getDocumentById = async (req, res, next) => {
           filePriority: '$priority',
           fileDate: '$registrationDate',
           targetAudience: '$accessControl',
+          contactDetails: { $ifNull: ['$contactDetails', null] },
           pageNumber: {
             $cond: {
               if: { $gt: [{ $size: '$files' }, 0] },
@@ -2522,6 +2724,9 @@ export const permanentDelete = async (req, res, next) => {
     // Clean up all attached files in DocumentFile collection
     await DocumentFile.deleteMany({ documentId: id });
 
+    // Clean up contact details in DocumentContact collection
+    await DocumentContact.deleteMany({ documentId: id });
+
     // Log the permanent deletion action before removing the document
     await recordDocumentLog({
       fileId: document._id,
@@ -3272,6 +3477,53 @@ export const searchAndListDocumentsAlphabetical = async (req, res, next) => {
       ...formatted,
       ...(chosenLetter ? { letter: chosenLetter.toUpperCase() } : {}),
       ...(appliedDateLabel ? { dateApplied: appliedDateLabel, createdDateApplied: appliedDateLabel } : {}),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * PUT /api/documents/:id/contact
+ * Create or update sender/contact details for an existing document.
+ */
+export const upsertDocumentContact = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { hasContactData, contactPayload, errorMessage } = parseAndValidateContactDetails(req.body);
+    if (errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: errorMessage,
+      });
+    }
+
+    if (!hasContactData) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one contact details field is required',
+      });
+    }
+
+    const updatedContact = await DocumentContact.findOneAndUpdate(
+      { documentId: id },
+      { $set: { documentId: id, ...contactPayload } },
+      { upsert: true, new: true, runValidators: true }
+    );
+
+    await recordDocumentLog({
+      fileId: id,
+      fileNumber: req.document?.fileNumber || '',
+      user: req.user,
+      action: 'Contact Details Updated',
+      details: `Updated contact details (${contactPayload.designationOrName || contactPayload.organization || 'Sender'})`,
+      req,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Document contact details saved successfully',
+      data: updatedContact,
     });
   } catch (error) {
     next(error);
