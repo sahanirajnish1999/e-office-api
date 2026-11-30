@@ -4320,3 +4320,442 @@ describe('Phone Uniqueness, Validation & Error Handling', () => {
     assert.ok(responseData.message.includes('valid 10-digit mobile number'));
   });
 });
+
+describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSummary)', () => {
+  it('stores single durationSeconds in UserTimeline, pre-computed totals in UserTimelineSummary, and leaves User schema untouched', async () => {
+    const { User } = await import('../src/models/user.model.js');
+    const { UserTimeline } = await import('../src/models/user.timeline.model.js');
+    const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
+
+    // Existing User schema must remain untouched
+    assert.strictEqual(User.schema.paths.currentStatus, undefined);
+    assert.strictEqual(User.schema.paths.activeTimelineId, undefined);
+
+    // UserTimeline uses single durationSeconds field
+    const logPaths = Object.keys(UserTimeline.schema.paths);
+    assert.ok(logPaths.includes('durationSeconds'));
+    assert.strictEqual(logPaths.includes('actualDurationMinutes'), false);
+    assert.strictEqual(logPaths.includes('actualDurationSeconds'), false);
+
+    // UserTimelineSummary stores totalBreaksCount, totalDurationSeconds, totalDurationMinutes, and categoryStats
+    const summaryPaths = Object.keys(UserTimelineSummary.schema.paths);
+    assert.ok(summaryPaths.includes('totalBreaksCount'));
+    assert.ok(summaryPaths.includes('totalDurationSeconds'));
+    assert.ok(summaryPaths.includes('totalDurationMinutes'));
+    for (const cat of ['busy', 'meeting', 'tea_break', 'lunch_break', 'others']) {
+      const catPath = UserTimelineSummary.schema.path(`categoryStats.${cat}`);
+      assert.ok(catPath, `categoryStats.${cat} path must exist`);
+      assert.ok(catPath.schema.paths.count, `categoryStats.${cat}.count must exist`);
+      assert.ok(catPath.schema.paths.durationSeconds, `categoryStats.${cat}.durationSeconds must exist`);
+      assert.ok(catPath.schema.paths.durationMinutes, `categoryStats.${cat}.durationMinutes must exist`);
+    }
+  });
+
+  it('supports starting a break, blocking double start, early resume calculation, and updating UserTimelineSummary', async () => {
+    const { UserTimeline } = await import('../src/models/user.timeline.model.js');
+    const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
+    const {
+      startBreak,
+      resumeWork,
+      getCurrentStatus,
+      getUserTimelineSummary,
+      getUserTimeline,
+    } = await import('../src/controllers/user.status.controller.js');
+
+    const origLogFindOne = UserTimeline.findOne;
+    const origLogCreate = UserTimeline.create;
+    const origLogFindOneAndUpdate = UserTimeline.findOneAndUpdate;
+    const origLogCount = UserTimeline.countDocuments;
+    const origLogFind = UserTimeline.find;
+    const origSumFindOne = UserTimelineSummary.findOne;
+    const origSumFindOneAndUpdate = UserTimelineSummary.findOneAndUpdate;
+
+    let activeLog = null;
+    const logs = [];
+    const summaries = {};
+
+    const getSumDoc = (periodType, periodKey) => {
+      const k = `${periodType}:${periodKey}`;
+      if (!summaries[k]) {
+        summaries[k] = {
+          userId: '650c1f1e1f1e1f1e1f1e1001',
+          periodType,
+          periodKey,
+          currentStatus: 'available',
+          activeTimelineId: null,
+          totalBreaksCount: 0,
+          totalDurationSeconds: 0,
+          totalDurationMinutes: 0,
+          categoryStats: {
+            busy: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+            meeting: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+            tea_break: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+            lunch_break: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+            others: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+          },
+          save: async () => summaries[k],
+        };
+      }
+      return summaries[k];
+    };
+
+    UserTimeline.findOne = (query) => {
+      const result = query.endedAt === null ? activeLog : logs[0] || null;
+      return {
+        lean: async () => result,
+        then: (resolve) => Promise.resolve(result).then(resolve),
+      };
+    };
+
+    UserTimeline.create = async (data) => {
+      activeLog = { _id: '650c1f1e1f1e1f1e1f1e7001', ...data };
+      logs.push(activeLog);
+      return activeLog;
+    };
+
+    UserTimeline.findOneAndUpdate = async (query, update) => {
+      if (!activeLog || activeLog._id !== query._id) return null;
+      Object.assign(activeLog, update.$set);
+      const closed = { ...activeLog };
+      activeLog = null;
+      return closed;
+    };
+
+    UserTimeline.countDocuments = async () => logs.length;
+    UserTimeline.find = () => ({
+      select: () => ({
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              lean: async () => logs,
+            }),
+          }),
+        }),
+      }),
+    });
+
+    UserTimelineSummary.findOne = (query) => {
+      const doc = summaries[`${query.periodType}:${query.periodKey}`] || null;
+      return {
+        lean: async () => doc,
+        then: (resolve) => Promise.resolve(doc).then(resolve),
+      };
+    };
+
+    UserTimelineSummary.findOneAndUpdate = async (query, update) => {
+      const doc = getSumDoc(query.periodType, query.periodKey);
+      if (update.$set) Object.assign(doc, update.$set);
+      if (update.$inc) {
+        doc.totalBreaksCount += update.$inc.totalBreaksCount || 0;
+        doc.totalDurationSeconds += update.$inc.totalDurationSeconds || 0;
+        for (const [k, val] of Object.entries(update.$inc)) {
+          if (k.startsWith('categoryStats.')) {
+            const [, cat, field] = k.split('.');
+            doc.categoryStats[cat][field] += val;
+          }
+        }
+      }
+      return doc;
+    };
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    const userCtx = {
+      id: '650c1f1e1f1e1f1e1f1e1001',
+      departmentId: '650c1f1e1f1e1f1e1f1e2001',
+    };
+
+    // 1. Start Tea Break for 30 minutes
+    await startBreak(
+      {
+        body: { breakType: 'Tea Break', estimatedMinutes: 30, remarks: 'Quick tea' },
+        headers: {},
+        ip: '127.0.0.1',
+        user: userCtx,
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.breakType, 'tea_break');
+    assert.strictEqual(responseData.data.remainingSeconds, 1800);
+    assert.strictEqual(responseData.data.elapsedSeconds, undefined);
+    assert.strictEqual(responseData.data.isOvertime, undefined);
+
+    // 2. Reject starting another break while active
+    await startBreak(
+      {
+        body: { breakType: 'meeting', estimatedMinutes: 15 },
+        headers: {},
+        user: userCtx,
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 409);
+
+    // Backdate startedAt by 120 seconds so early resume records exact 120s
+    activeLog.startedAt = new Date(Date.now() - 120 * 1000);
+
+    // 3. Get Current Status (live status + timer only, no summary payload)
+    await getCurrentStatus({ user: userCtx }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.currentStatus, 'tea_break');
+    assert.ok(responseData.data.activeBreak.elapsedSeconds >= 119);
+    assert.strictEqual(responseData.data.todaySummary, undefined);
+
+    // 4. Resume early
+    await resumeWork({ user: userCtx }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.currentStatus, 'available');
+    assert.strictEqual(responseData.data.breakType, 'tea_break');
+    assert.strictEqual(responseData.data.completionType, 'resumed_early');
+    assert.ok(responseData.data.durationSeconds >= 119);
+    assert.strictEqual(responseData.data.todaySummary, undefined);
+    assert.strictEqual(responseData.data.lifetimeSummary, undefined);
+
+    // 5. Fetch pre-computed summary (unfiltered + filtered by period & breakType) & timeline
+    await getUserTimelineSummary({ query: {}, user: userCtx }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.daily.totalBreaksCount, 1);
+    assert.strictEqual(responseData.data.lifetime.totalBreaksCount, 1);
+    assert.strictEqual(
+      responseData.data.lifetime.totalDurationSeconds,
+      responseData.data.daily.totalDurationSeconds
+    );
+
+    await getUserTimelineSummary(
+      { query: { period: 'daily', breakType: 'tea_break' }, user: userCtx },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.lifetime, undefined);
+    assert.deepStrictEqual(Object.keys(responseData.data.daily.categoryStats), ['tea_break']);
+    assert.strictEqual(responseData.data.daily.totalBreaksCount, 1);
+
+    await getUserTimeline({ query: { range: 'today' }, user: userCtx }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.length, 1);
+    assert.strictEqual(responseData.summary, undefined);
+    assert.strictEqual(responseData.data[0].durationMinutes, undefined);
+    assert.strictEqual(responseData.data[0].formattedDuration, undefined);
+    assert.strictEqual(responseData.data[0].expectedEndAt, undefined);
+    assert.ok(responseData.data[0].durationSeconds >= 119);
+
+    // Restore stubs
+    UserTimeline.findOne = origLogFindOne;
+    UserTimeline.create = origLogCreate;
+    UserTimeline.findOneAndUpdate = origLogFindOneAndUpdate;
+    UserTimeline.countDocuments = origLogCount;
+    UserTimeline.find = origLogFind;
+    UserTimelineSummary.findOne = origSumFindOne;
+    UserTimelineSummary.findOneAndUpdate = origSumFindOneAndUpdate;
+  });
+
+  it('enforces super_admin, ministry_admin, and department_admin scoping for getUserTimelineById and getUserSummaryById', async () => {
+    const { User } = await import('../src/models/user.model.js');
+    const { UserTimeline } = await import('../src/models/user.timeline.model.js');
+    const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
+    const {
+      getUserTimelineById,
+      getUserSummaryById,
+    } = await import('../src/controllers/user.status.controller.js');
+
+    const origUserFindById = User.findById;
+    const origLogCount = UserTimeline.countDocuments;
+    const origLogFind = UserTimeline.find;
+    const origSumFindOne = UserTimelineSummary.findOne;
+
+    const ministryA = '650c1f1e1f1e1f1e1f1e00a1';
+    const ministryB = '650c1f1e1f1e1f1e1f1e00b2';
+    const deptEng = '650c1f1e1f1e1f1e1f1e2001';
+    const deptFin = '650c1f1e1f1e1f1e1f1e2002';
+    const empEngId = '650c1f1e1f1e1f1e1f1e3001';
+    const empFinId = '650c1f1e1f1e1f1e1f1e3002';
+    const deptAdminId = '650c1f1e1f1e1f1e1f1e3003';
+
+    const usersById = {
+      [empEngId]: {
+        _id: empEngId,
+        name: 'Eng Employee',
+        email: 'eng.emp@gov.in',
+        employeeId: 'MOR/ENG/001',
+        role: 'employee',
+        departmentId: { _id: deptEng, name: 'Engineering', code: 'ENG', ministryId: ministryA },
+      },
+      [empFinId]: {
+        _id: empFinId,
+        name: 'Fin Employee',
+        email: 'fin.emp@gov.in',
+        employeeId: 'MOR/FIN/001',
+        role: 'employee',
+        departmentId: { _id: deptFin, name: 'Finance', code: 'FIN', ministryId: ministryB },
+      },
+      [deptAdminId]: {
+        _id: deptAdminId,
+        name: 'Eng Dept Admin',
+        email: 'eng.admin@gov.in',
+        employeeId: 'MOR/ENG/000',
+        role: 'department_admin',
+        departmentId: { _id: deptEng, name: 'Engineering', code: 'ENG', ministryId: ministryA },
+      },
+    };
+
+    User.findById = (id) => ({
+      select: () => ({
+        populate: () => ({
+          lean: async () => usersById[id] || null,
+        }),
+      }),
+    });
+
+    const sampleLogs = [
+      {
+        _id: '650c1f1e1f1e1f1e1f1e7771',
+        breakType: 'meeting',
+        estimatedMinutes: 30,
+        startedAt: new Date(),
+        endedAt: new Date(),
+        durationSeconds: 600,
+        completionType: 'resumed_early',
+      },
+    ];
+    UserTimeline.countDocuments = async () => sampleLogs.length;
+    UserTimeline.find = () => ({
+      select: () => ({
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              lean: async () => sampleLogs,
+            }),
+          }),
+        }),
+      }),
+    });
+    UserTimelineSummary.findOne = (q) => ({
+      lean: async () => ({
+        periodType: q.periodType,
+        periodKey: q.periodKey,
+        currentStatus: 'available',
+        totalBreaksCount: 1,
+        totalDurationSeconds: 600,
+        totalDurationMinutes: 10,
+        categoryStats: {
+          busy: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+          meeting: { count: 1, durationSeconds: 600, durationMinutes: 10 },
+          tea_break: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+          lunch_break: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+          others: { count: 0, durationSeconds: 0, durationMinutes: 0 },
+        },
+      }),
+    });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    // 1. super_admin can inspect any user's timeline and summary
+    await getUserTimelineById(
+      { params: { userId: empFinId }, query: { range: 'today' }, user: { role: 'super_admin' } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.user.employeeId, 'MOR/FIN/001');
+    assert.strictEqual(responseData.data.length, 1);
+
+    await getUserSummaryById(
+      { params: { userId: empFinId }, query: { period: 'daily' }, user: { role: 'super_admin' } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.daily.totalDurationSeconds, 600);
+
+    // 2. ministry_admin can view users under their ministry, blocked for other ministries (403)
+    await getUserSummaryById(
+      {
+        params: { userId: empEngId },
+        query: {},
+        user: { role: 'ministry_admin', ministryId: ministryA },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.lifetime.categoryStats.meeting.count, 1);
+
+    await getUserTimelineById(
+      {
+        params: { userId: empFinId },
+        query: {},
+        user: { role: 'ministry_admin', ministryId: ministryA },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    // 3. department_admin can view employees in own department, blocked for other depts or non-employees
+    await getUserTimelineById(
+      {
+        params: { userId: empEngId },
+        query: {},
+        user: { role: 'department_admin', departmentId: deptEng },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.length, 1);
+
+    await getUserSummaryById(
+      {
+        params: { userId: empFinId },
+        query: {},
+        user: { role: 'department_admin', departmentId: deptEng },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    await getUserTimelineById(
+      {
+        params: { userId: deptAdminId },
+        query: {},
+        user: { role: 'department_admin', departmentId: deptEng },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    // Restore stubs
+    User.findById = origUserFindById;
+    UserTimeline.countDocuments = origLogCount;
+    UserTimeline.find = origLogFind;
+    UserTimelineSummary.findOne = origSumFindOne;
+  });
+});

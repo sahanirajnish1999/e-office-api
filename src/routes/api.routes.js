@@ -12,6 +12,7 @@ import virtualStickyRoutes from './virtual.sticky.routes.js';
 import notificationRoutes from './notification.routes.js';
 import documentWorkflowStatusRoutes from './document.workflow.status.routes.js';
 import emailTemplateRoutes from './email.template.routes.js';
+import userStatusRoutes from './user.status.routes.js';
 
 const router = Router();
 
@@ -28,5 +29,6 @@ router.use('/virtual-stickies', virtualStickyRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/mail', mailRoutes);
 router.use('/email-templates', emailTemplateRoutes);
+router.use('/user-status', userStatusRoutes);
 
 export default router;
