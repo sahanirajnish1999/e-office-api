@@ -11,7 +11,6 @@ import { DocumentSignature } from '../models/document.signature.model.js';
 import { DocumentRemark } from '../models/document.remark.model.js';
 import { DocumentFile } from '../models/document.file.model.js';
 import { DocumentContact } from '../models/document.contact.model.js';
-import { DocumentOption, toKebabCase } from '../models/document.option.model.js';
 import { DocumentReplica } from '../models/document.replica.model.js';
 import { VirtualStickyNote } from '../models/virtual.sticky.model.js';
 import { User } from '../models/user.model.js';
@@ -99,59 +98,6 @@ const parseStringArray = (raw) => {
     }
   }
   return [...new Set(items.map((v) => String(v || '').trim()).filter(Boolean))];
-};
-
-export const validateDynamicDocumentOptions = async (fieldValues = {}, forceCheck = false) => {
-  if (!forceCheck && mongoose.connection?.readyState !== 1) {
-    return null;
-  }
-
-  const pairs = [
-    ['forms_of_communication', fieldValues.formsOfCommunication],
-    ['language', fieldValues.language ? [fieldValues.language] : []],
-    ['delivery_mode', fieldValues.deliveryMode ? [fieldValues.deliveryMode] : []],
-    ['mode', fieldValues.mode ? [fieldValues.mode] : []],
-    ['sender_type', fieldValues.senderType ? [fieldValues.senderType] : []],
-    ['vip', fieldValues.vip ? [fieldValues.vip] : []],
-    ['main_category', fieldValues.mainCategory ? [fieldValues.mainCategory] : []],
-    ['sub_category', fieldValues.subCategory ? [fieldValues.subCategory] : []],
-  ].filter(([, vals]) => vals.length > 0);
-
-  if (pairs.length === 0) return null;
-
-  const optionTypesToCheck = pairs.map(([t]) => t);
-  const activeOptions = await DocumentOption.find({
-    optionType: { $in: optionTypesToCheck },
-    isActive: true,
-  })
-    .select('optionType label value')
-    .lean();
-
-  if (!activeOptions || activeOptions.length === 0) return null;
-
-  const allowedByType = new Map();
-  for (const opt of activeOptions) {
-    if (!allowedByType.has(opt.optionType)) {
-      allowedByType.set(opt.optionType, new Set());
-    }
-    allowedByType.get(opt.optionType).add(opt.label.toLowerCase());
-    allowedByType.get(opt.optionType).add(opt.value.toLowerCase());
-  }
-
-  for (const [optType, submittedValues] of pairs) {
-    const allowedSet = allowedByType.get(optType);
-    // Only enforce dynamic list when Super Admin has configured active options for that type
-    if (!allowedSet || allowedSet.size === 0) continue;
-
-    for (const val of submittedValues) {
-      const lower = val.toLowerCase();
-      if (!allowedSet.has(lower) && !allowedSet.has(toKebabCase(val))) {
-        return `Invalid value '${val}' for ${optType}. Choose from configured active options.`;
-      }
-    }
-  }
-
-  return null;
 };
 
 /**
@@ -305,23 +251,6 @@ export const createDocument = async (req, res, next) => {
     const cleanVip = String(vip ?? '').trim();
     const cleanMainCategory = String(mainCategory || main_category || '').trim();
     const cleanSubCategory = String(subCategory || sub_category || '').trim();
-
-    const optionValidationError = await validateDynamicDocumentOptions({
-      formsOfCommunication: parsedFormsOfCommunication,
-      language: cleanLanguage,
-      deliveryMode: cleanDeliveryMode,
-      mode: cleanMode,
-      senderType: cleanSenderType,
-      vip: cleanVip,
-      mainCategory: cleanMainCategory,
-      subCategory: cleanSubCategory,
-    });
-    if (optionValidationError) {
-      return res.status(400).json({
-        success: false,
-        message: optionValidationError,
-      });
-    }
 
     // Parse allowedUsers if sent as string
     let parsedAllowedUsers = [];

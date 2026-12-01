@@ -3983,37 +3983,7 @@ describe('Project Tests', () => {
   });
 });
 
-describe('Email Template System & HTML Security Sanitizer', () => {
-  it('blocks malicious HTML tags, inline event handlers, JS URIs, and obfuscated entities', async () => {
-    const { validateAndSanitizeEmailHtml } = await import('../src/utils/html.sanitizer.util.js');
-
-    const scriptRes = validateAndSanitizeEmailHtml('<div>Hello</div><script>alert(1)</script>');
-    assert.strictEqual(scriptRes.valid, false);
-    assert.ok(scriptRes.violations.some((v) => v.includes('<script>')));
-
-    const onClickRes = validateAndSanitizeEmailHtml('<a href="https://example.com" onclick="steal()">Click</a>');
-    assert.strictEqual(onClickRes.valid, false);
-    assert.ok(onClickRes.violations.some((v) => v.includes('onclick')));
-
-    const jsUriRes = validateAndSanitizeEmailHtml('<a href="javascript:alert(1)">Link</a>');
-    assert.strictEqual(jsUriRes.valid, false);
-
-    const entityBypassRes = validateAndSanitizeEmailHtml('<a href="&#x6a;avascript:alert(1)">Link</a>');
-    assert.strictEqual(entityBypassRes.valid, false);
-
-    const iframeRes = validateAndSanitizeEmailHtml('<iframe src="https://evil.com"></iframe>');
-    assert.strictEqual(iframeRes.valid, false);
-
-    const cssExprRes = validateAndSanitizeEmailHtml('<div style="width: expression(alert(1))">Hi</div>');
-    assert.strictEqual(cssExprRes.valid, false);
-
-    const safeHtml =
-      '<div style="font-family: Arial;"><img src="{{organization-logo-image}}" alt="Logo" /><h2>Hello {{username}}</h2><p>IP: [ip address]</p></div>';
-    const safeRes = validateAndSanitizeEmailHtml(safeHtml);
-    assert.strictEqual(safeRes.valid, true);
-    assert.strictEqual(safeRes.violations.length, 0);
-  });
-
+describe('Static HTML Email Templates & Placeholder Rendering', () => {
   it('renders both {{...}} and [...] placeholders and escapes injected HTML values', async () => {
     const { renderTemplateString, extractPlaceholders } = await import(
       '../src/utils/email.template.util.js'
@@ -4044,124 +4014,7 @@ describe('Email Template System & HTML Security Sanitizer', () => {
     assert.ok(rendered.includes('https://example.com/logo.png'));
   });
 
-  it('allows Super Admin to create, preview, activate, and delete HTML email templates while rejecting JS', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const { EmailTemplate } = await import('../src/models/email.template.model.js');
-    const {
-      createEmailTemplate,
-      previewEmailTemplate,
-      activateEmailTemplate,
-      deleteEmailTemplate,
-    } = await import('../src/controllers/email.template.controller.js');
-
-    const origCreate = EmailTemplate.create;
-    const origUpdateMany = EmailTemplate.updateMany;
-    const origFindById = EmailTemplate.findById;
-    const origFindByIdAndDelete = EmailTemplate.findByIdAndDelete;
-
-    let savedDoc = null;
-    EmailTemplate.updateMany = async () => ({ modifiedCount: 0 });
-    EmailTemplate.create = async (data) => {
-      savedDoc = {
-        ...data,
-        _id: '650c1f1e1f1e1f1e1f1e9901',
-        save: async () => savedDoc,
-      };
-      return savedDoc;
-    };
-    EmailTemplate.findById = async () => savedDoc;
-    EmailTemplate.findByIdAndDelete = async () => savedDoc;
-
-    let statusCode = 0;
-    let responseData = null;
-    const mockRes = {
-      status(code) {
-        statusCode = code;
-        return this;
-      },
-      json(data) {
-        responseData = data;
-        return this;
-      },
-    };
-
-    // 1. Reject template containing <script>
-    await createEmailTemplate(
-      {
-        body: {
-          name: 'Malicious Template',
-          eventKey: 'account_created',
-          subject: 'Hello {{username}}',
-          html: '<div>Hi {{username}}</div><script>fetch("http://evil")</script>',
-        },
-        user: { _id: '650c1f1e1f1e1f1e1f1e0001', name: 'Super Admin' },
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 400);
-    assert.strictEqual(responseData.success, false);
-    assert.ok(responseData.violations.length > 0);
-
-    // 2. Create clean template
-    await createEmailTemplate(
-      {
-        body: {
-          name: 'Clean Welcome Template',
-          eventKey: 'account_created',
-          subject: 'Welcome {{username}}',
-          html: '<div><img src="{{organization-logo-image}}" /><h1>Welcome {{username}}</h1><p>Email: [email] | IP: {{ip address}}</p></div>',
-        },
-        user: { _id: '650c1f1e1f1e1f1e1f1e0001', name: 'Super Admin' },
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 201);
-    assert.strictEqual(responseData.success, true);
-    assert.ok(fs.existsSync(path.resolve(process.cwd(), savedDoc.htmlFilePath)));
-
-    // 3. Preview template
-    await previewEmailTemplate(
-      {
-        params: { id: savedDoc._id },
-        body: { variables: { username: 'Ankit', email: 'ankit@gov.in' } },
-        ip: '192.168.1.10',
-        user: { name: 'Super Admin' },
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 200);
-    assert.ok(responseData.data.html.includes('Welcome Ankit'));
-    assert.ok(responseData.data.html.includes('192.168.1.10'));
-
-    // 4. Activate template
-    await activateEmailTemplate(
-      {
-        params: { id: savedDoc._id },
-        user: { _id: '650c1f1e1f1e1f1e1f1e0001' },
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(savedDoc.isActive, true);
-
-    // 5. Delete template and verify file removal
-    const fileToCheck = path.resolve(process.cwd(), savedDoc.htmlFilePath);
-    await deleteEmailTemplate({ params: { id: savedDoc._id } }, mockRes, () => {});
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(fs.existsSync(fileToCheck), false);
-
-    EmailTemplate.create = origCreate;
-    EmailTemplate.updateMany = origUpdateMany;
-    EmailTemplate.findById = origFindById;
-    EmailTemplate.findByIdAndDelete = origFindByIdAndDelete;
-  });
-
-  it('sends emails using default .html template files when no custom DB template is active', async () => {
+  it('sends emails using built-in static .html template files', async () => {
     const { sendAccountCreatedEmail, sendPasswordResetEmail } = await import(
       '../src/utils/mail.util.js'
     );
@@ -4322,14 +4175,18 @@ describe('Phone Uniqueness, Validation & Error Handling', () => {
 });
 
 describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSummary)', () => {
-  it('stores single durationSeconds in UserTimeline, pre-computed totals in UserTimelineSummary, and leaves User schema untouched', async () => {
+  it('stores hidden currentStatus (select: false) on User, single durationSeconds in UserTimeline, and totals in UserTimelineSummary', async () => {
     const { User } = await import('../src/models/user.model.js');
     const { UserTimeline } = await import('../src/models/user.timeline.model.js');
     const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
 
-    // Existing User schema must remain untouched
-    assert.strictEqual(User.schema.paths.currentStatus, undefined);
-    assert.strictEqual(User.schema.paths.activeTimelineId, undefined);
+    // User.currentStatus exists with select: false and is omitted by toJSON()
+    const currentStatusPath = User.schema.paths.currentStatus;
+    assert.ok(currentStatusPath, 'User schema must include currentStatus');
+    assert.strictEqual(currentStatusPath.options.default, 'available');
+    assert.strictEqual(currentStatusPath.options.select, false);
+    const sampleUserJson = new User({ name: 'Test User', email: 'test@gov.in', password: 'Password123!' }).toJSON();
+    assert.strictEqual(sampleUserJson.currentStatus, undefined);
 
     // UserTimeline uses single durationSeconds field
     const logPaths = Object.keys(UserTimeline.schema.paths);
@@ -4352,16 +4209,16 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
   });
 
   it('supports starting a break, blocking double start, early resume calculation, and updating UserTimelineSummary', async () => {
+    const { User } = await import('../src/models/user.model.js');
     const { UserTimeline } = await import('../src/models/user.timeline.model.js');
     const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
     const {
       startBreak,
       resumeWork,
-      getCurrentStatus,
-      getUserTimelineSummary,
       getUserTimeline,
     } = await import('../src/controllers/user.status.controller.js');
 
+    const origUserFindByIdAndUpdate = User.findByIdAndUpdate;
     const origLogFindOne = UserTimeline.findOne;
     const origLogCreate = UserTimeline.create;
     const origLogFindOneAndUpdate = UserTimeline.findOneAndUpdate;
@@ -4369,6 +4226,12 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     const origLogFind = UserTimeline.find;
     const origSumFindOne = UserTimelineSummary.findOne;
     const origSumFindOneAndUpdate = UserTimelineSummary.findOneAndUpdate;
+
+    let syncedUserStatus = 'available';
+    User.findByIdAndUpdate = async (id, update) => {
+      if (update?.currentStatus) syncedUserStatus = update.currentStatus;
+      return { _id: id, currentStatus: syncedUserStatus };
+    };
 
     let activeLog = null;
     const logs = [];
@@ -4488,6 +4351,7 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
       () => {}
     );
     assert.strictEqual(statusCode, 201);
+    assert.strictEqual(syncedUserStatus, 'tea_break');
     assert.strictEqual(responseData.data.breakType, 'tea_break');
     assert.strictEqual(responseData.data.remainingSeconds, 1800);
     assert.strictEqual(responseData.data.elapsedSeconds, undefined);
@@ -4508,16 +4372,10 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     // Backdate startedAt by 120 seconds so early resume records exact 120s
     activeLog.startedAt = new Date(Date.now() - 120 * 1000);
 
-    // 3. Get Current Status (live status + timer only, no summary payload)
-    await getCurrentStatus({ user: userCtx }, mockRes, () => {});
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.data.currentStatus, 'tea_break');
-    assert.ok(responseData.data.activeBreak.elapsedSeconds >= 119);
-    assert.strictEqual(responseData.data.todaySummary, undefined);
-
-    // 4. Resume early
+    // 3. Resume early
     await resumeWork({ user: userCtx }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
+    assert.strictEqual(syncedUserStatus, 'available');
     assert.strictEqual(responseData.data.currentStatus, 'available');
     assert.strictEqual(responseData.data.breakType, 'tea_break');
     assert.strictEqual(responseData.data.completionType, 'resumed_early');
@@ -4525,25 +4383,15 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     assert.strictEqual(responseData.data.todaySummary, undefined);
     assert.strictEqual(responseData.data.lifetimeSummary, undefined);
 
-    // 5. Fetch pre-computed summary (unfiltered + filtered by period & breakType) & timeline
-    await getUserTimelineSummary({ query: {}, user: userCtx }, mockRes, () => {});
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.data.daily.totalBreaksCount, 1);
-    assert.strictEqual(responseData.data.lifetime.totalBreaksCount, 1);
+    // 5. Verify pre-computed UserTimelineSummary updates & fetch user timeline (without merged summary)
+    const todaySumKey = `daily:${new Date(logs[0].startedAt).toISOString().slice(0, 10)}`;
+    assert.strictEqual(summaries[todaySumKey].totalBreaksCount, 1);
+    assert.strictEqual(summaries['lifetime:all'].totalBreaksCount, 1);
+    assert.strictEqual(summaries['lifetime:all'].categoryStats.tea_break.count, 1);
     assert.strictEqual(
-      responseData.data.lifetime.totalDurationSeconds,
-      responseData.data.daily.totalDurationSeconds
+      summaries['lifetime:all'].totalDurationSeconds,
+      summaries[todaySumKey].totalDurationSeconds
     );
-
-    await getUserTimelineSummary(
-      { query: { period: 'daily', breakType: 'tea_break' }, user: userCtx },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.data.lifetime, undefined);
-    assert.deepStrictEqual(Object.keys(responseData.data.daily.categoryStats), ['tea_break']);
-    assert.strictEqual(responseData.data.daily.totalBreaksCount, 1);
 
     await getUserTimeline({ query: { range: 'today' }, user: userCtx }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
@@ -4555,6 +4403,7 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     assert.ok(responseData.data[0].durationSeconds >= 119);
 
     // Restore stubs
+    User.findByIdAndUpdate = origUserFindByIdAndUpdate;
     UserTimeline.findOne = origLogFindOne;
     UserTimeline.create = origLogCreate;
     UserTimeline.findOneAndUpdate = origLogFindOneAndUpdate;
@@ -4954,107 +4803,22 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
   });
 });
 
-describe('Dynamic Document Dropdown Options (DocumentOption)', () => {
-  it('supports Super Admin create, bulk create, grouped read, update, cascade-guarded delete, and validation', async () => {
-    const { DocumentOption, DOCUMENT_OPTION_TYPES, toKebabCase } = await import(
-      '../src/models/document.option.model.js'
+describe('Document Dropdown Options (Static Enum Config)', () => {
+  it('returns language, forms_of_communication, and grouped { name, value } lists without DB queries', async () => {
+    const { DOCUMENT_OPTIONS, DOCUMENT_OPTION_TYPES } = await import(
+      '../src/config/document.options.js'
     );
-    assert.strictEqual(toKebabCase('Meeting Notice'), 'meeting-notice');
-    assert.strictEqual(toKebabCase('DO Letter'), 'do-letter');
-    assert.strictEqual(toKebabCase('Track_Modernization / Phase 2'), 'track-modernization-phase-2');
-    const {
-      getPublicDocumentOptions,
-      getDocumentOptions,
-      createDocumentOptions,
-      updateDocumentOption,
-      deleteDocumentOption,
-    } = await import('../src/controllers/document.option.controller.js');
-    const { validateDynamicDocumentOptions } = await import(
-      '../src/controllers/document.controller.js'
+    const { getDocumentOptions } = await import(
+      '../src/controllers/document.option.controller.js'
     );
 
-    assert.ok(DOCUMENT_OPTION_TYPES.includes('forms_of_communication'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('language'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('forms_of_communication'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('delivery_mode'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('sender_type'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('vip'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('main_category'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('sub_category'));
-
-    const origFind = DocumentOption.find;
-    const origFindOne = DocumentOption.findOne;
-    const origFindById = DocumentOption.findById;
-    const origCreate = DocumentOption.create;
-    const origCount = DocumentOption.countDocuments;
-    const origDeleteMany = DocumentOption.deleteMany;
-    const origFindByIdAndDelete = DocumentOption.findByIdAndDelete;
-
-    let seq = 1;
-    const store = [];
-
-    DocumentOption.findOne = async (q) => {
-      return (
-        store.find((item) => {
-          if (q._id?.$ne && item._id === q._id.$ne) return false;
-          if (q.optionType && item.optionType !== q.optionType) return false;
-          if (q.value && item.value !== q.value) return false;
-          if (q.parentId !== undefined && String(item.parentId) !== String(q.parentId)) return false;
-          return true;
-        }) || null
-      );
-    };
-
-    DocumentOption.findById = async (id) => store.find((i) => i._id === id) || null;
-
-    DocumentOption.create = async (data) => {
-      const doc = {
-        _id: `650c1f1e1f1e1f1e1f1ea00${seq++}`,
-        ...data,
-        save: async function () {
-          return this;
-        },
-      };
-      store.push(doc);
-      return doc;
-    };
-
-    DocumentOption.find = (filter = {}) => {
-      const matched = store.filter((item) => {
-        if (filter.isActive !== undefined && item.isActive !== filter.isActive) return false;
-        if (filter.optionType) {
-          if (filter.optionType.$in && !filter.optionType.$in.includes(item.optionType)) return false;
-          if (typeof filter.optionType === 'string' && item.optionType !== filter.optionType) return false;
-        }
-        return true;
-      });
-      return {
-        select: () => ({
-          lean: async () => matched,
-          sort: () => ({
-            lean: async () => matched,
-          }),
-        }),
-        populate: () => ({
-          sort: () => ({
-            lean: async () => matched,
-          }),
-        }),
-      };
-    };
-
-    DocumentOption.countDocuments = async (q) =>
-      store.filter((i) => String(i.parentId) === String(q.parentId)).length;
-
-    DocumentOption.deleteMany = async (q) => {
-      for (let i = store.length - 1; i >= 0; i--) {
-        if (String(store[i].parentId) === String(q.parentId)) store.splice(i, 1);
-      }
-    };
-
-    DocumentOption.findByIdAndDelete = async (id) => {
-      const idx = store.findIndex((i) => i._id === id);
-      if (idx >= 0) store.splice(idx, 1);
-    };
 
     let statusCode = 0;
     let responseData = null;
@@ -5068,102 +4832,114 @@ describe('Dynamic Document Dropdown Options (DocumentOption)', () => {
         return this;
       },
     };
-    const superAdmin = { _id: '650c1f1e1f1e1f1e1f1e0001', role: 'super_admin' };
 
-    // 1. Bulk create Forms of Communications (multiple options)
-    await createDocumentOptions(
-      {
-        body: { optionType: 'forms_of_communication', options: ['Letter', 'Email', 'DO Letter'] },
-        user: superAdmin,
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 201);
-    assert.strictEqual(responseData.data.length, 3);
-
-    // 2. Create Main Category and linked Sub Category
-    await createDocumentOptions(
-      { body: { optionType: 'main_category', label: 'Infrastructure' }, user: superAdmin },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 201);
-    const mainCatId = responseData.data._id;
-
-    await createDocumentOptions(
-      {
-        body: { optionType: 'sub_category', label: 'Track Modernization', parentId: mainCatId },
-        user: superAdmin,
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 201);
-    const subCatId = responseData.data._id;
-
-    // 3. Read public lean options (no auth, kebab-case values, no unnecessary fields) & grouped admin options
-    await getPublicDocumentOptions({ query: {} }, mockRes, () => {});
+    // 1. Fetch optionType = language
+    getDocumentOptions({ query: { optionType: 'language' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.supportedTypes, undefined);
-    assert.strictEqual(responseData.data.forms_of_communication.length, 3);
-    assert.strictEqual(responseData.data.forms_of_communication[2].value, 'do-letter');
-    assert.strictEqual(responseData.data.sub_category[0].value, 'track-modernization');
-    assert.strictEqual(responseData.data.forms_of_communication[0].optionType, undefined);
-    assert.strictEqual(responseData.data.forms_of_communication[0].createdBy, undefined);
-    assert.strictEqual(responseData.data.forms_of_communication[0].isActive, undefined);
+    assert.strictEqual(responseData.optionType, 'language');
+    assert.ok(Array.isArray(responseData.data));
+    assert.ok(responseData.data.some((opt) => opt.name === 'English' && opt.value === 'english'));
+    assert.ok(responseData.data.some((opt) => opt.name === 'Hindi' && opt.value === 'hindi'));
 
-    await getPublicDocumentOptions({ query: { optionType: 'forms_of_communication' } }, mockRes, () => {});
+    // 2. Fetch formsOfCommunication alias with kebab-case values
+    getDocumentOptions({ query: { optionType: 'formsOfCommunication' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.strictEqual(Array.isArray(responseData.data), true);
-    assert.strictEqual(responseData.data.length, 3);
+    assert.strictEqual(responseData.optionType, 'forms_of_communication');
+    assert.ok(
+      responseData.data.some((opt) => opt.name === 'Meeting Notice' && opt.value === 'meeting-notice')
+    );
 
-    await getDocumentOptions({ query: {}, user: superAdmin }, mockRes, () => {});
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.data.forms_of_communication.length, 3);
-    assert.strictEqual(responseData.data.sub_category.length, 1);
-
-    // 4. Update option and check kebab-case value auto-updates
-    await updateDocumentOption(
-      { params: { id: subCatId }, body: { label: 'Meeting Notice' }, user: superAdmin },
+    // 3. Filter sub_category by mainCategory
+    getDocumentOptions(
+      { query: { optionType: 'sub_category', mainCategory: 'infrastructure' } },
       mockRes,
       () => {}
     );
     assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.data.label, 'Meeting Notice');
-    assert.strictEqual(responseData.data.value, 'meeting-notice');
+    assert.ok(responseData.data.length > 0);
+    assert.ok(responseData.data.every((opt) => opt.mainCategory === 'infrastructure'));
 
-    // 5. Dynamic document validation accepts both kebab-case value ('do-letter') and label ('Letter')
-    const validErr = await validateDynamicDocumentOptions(
-      { formsOfCommunication: ['Letter', 'do-letter'], mainCategory: 'infrastructure' },
-      true
-    );
-    assert.strictEqual(validErr, null);
+    // 4. Fetch all grouped options when optionType is omitted
+    getDocumentOptions({ query: {} }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.deepStrictEqual(responseData.data, DOCUMENT_OPTIONS);
 
-    const invalidErr = await validateDynamicDocumentOptions(
-      { formsOfCommunication: ['UnknownMode'] },
-      true
-    );
-    assert.ok(invalidErr && invalidErr.includes('forms_of_communication'));
-
-    // 6. Block deleting main_category while children exist, then cascade delete
-    await deleteDocumentOption({ params: { id: mainCatId }, query: {}, user: superAdmin }, mockRes, () => {});
+    // 5. Reject unknown optionType with 400
+    getDocumentOptions({ query: { optionType: 'invalid_type' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 400);
+    assert.strictEqual(responseData.success, false);
+  });
+});
 
-    await deleteDocumentOption(
-      { params: { id: mainCatId }, query: { cascade: 'true' }, user: superAdmin },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(store.some((i) => i._id === subCatId), false);
+describe('User Availability / Break-Lock Middleware (HTTP 403)', () => {
+  it('allows only basic read-only APIs and resume while on break using in-memory User.currentStatus', async () => {
+    const { checkUserAvailability, isAllowedDuringBreak } = await import('../src/middlewares/availability.middleware.js');
 
-    DocumentOption.find = origFind;
-    DocumentOption.findOne = origFindOne;
-    DocumentOption.findById = origFindById;
-    DocumentOption.create = origCreate;
-    DocumentOption.countDocuments = origCount;
-    DocumentOption.deleteMany = origDeleteMany;
-    DocumentOption.findByIdAndDelete = origFindByIdAndDelete;
+    const user = {
+      _id: '650c1f1e1f1e1f1e1f1e1001',
+      role: 'employee',
+      currentStatus: 'tea_break',
+    };
+
+    const invoke = (method, originalUrl) => {
+      let nextCalled = false;
+      let statusCode = 0;
+      let body = null;
+      checkUserAvailability(
+        { method, originalUrl, user },
+        {
+          status(code) {
+            statusCode = code;
+            return this;
+          },
+          json(data) {
+            body = data;
+            return this;
+          },
+        },
+        () => {
+          nextCalled = true;
+        }
+      );
+      return { nextCalled, statusCode, body };
+    };
+
+    // 1. Allowed endpoints during break
+    for (const [m, url] of [
+      ['GET', '/api/users/profile'],
+      ['GET', '/api/notifications/my?page=1'],
+      ['GET', '/api/notifications/counts'],
+      ['GET', '/api/notifications/650c1f1e1f1e1f1e1f1e9999'],
+      ['GET', '/api/user-status/timeline'],
+      ['GET', '/api/users/dashboard-summary'],
+      ['GET', '/api/documents/my-counts'],
+      ['GET', '/api/email-requests/my'],
+      ['POST', '/api/user-status/break/resume'],
+    ]) {
+      assert.strictEqual(isAllowedDuringBreak({ method: m, originalUrl: url }), true);
+      const res = invoke(m, url);
+      assert.strictEqual(res.nextCalled, true, `Expected ${m} ${url} to pass while on break`);
+    }
+
+    // 2. Blocked endpoints while on break (HTTP 403 USER_ON_BREAK)
+    for (const [m, url] of [
+      ['POST', '/api/documents'],
+      ['POST', '/api/documents/650c1f1e1f1e1f1e1f1e1001/forward'],
+      ['PATCH', '/api/notifications/650c1f1e1f1e1f1e1f1e9999/read'],
+      ['POST', '/api/notifications'],
+      ['GET', '/api/documents'],
+    ]) {
+      const res = invoke(m, url);
+      assert.strictEqual(res.nextCalled, false, `Expected ${m} ${url} to be blocked during break`);
+      assert.strictEqual(res.statusCode, 403);
+      assert.strictEqual(res.body.code, 'USER_ON_BREAK');
+      assert.strictEqual(res.body.data, undefined);
+      assert.ok(res.body.message.includes('tea_break'));
+    }
+
+    // 3. Once resumed (user.currentStatus = 'available'), all APIs unlock
+    user.currentStatus = 'available';
+    const unlocked = invoke('POST', '/api/documents');
+    assert.strictEqual(unlocked.nextCalled, true);
   });
 });

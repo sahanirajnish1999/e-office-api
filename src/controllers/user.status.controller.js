@@ -203,18 +203,21 @@ export const startBreak = async (req, res, next) => {
       ipAddress,
     });
 
-    await UserTimelineSummary.findOneAndUpdate(
-      { userId, periodType: 'lifetime', periodKey: 'all' },
-      {
-        $set: {
-          departmentId: req.user.departmentId || null,
-          ministryId: req.user.ministryId || null,
-          currentStatus: breakType,
-          activeTimelineId: timelineEntry._id,
+    await Promise.all([
+      UserTimelineSummary.findOneAndUpdate(
+        { userId, periodType: 'lifetime', periodKey: 'all' },
+        {
+          $set: {
+            departmentId: req.user.departmentId || null,
+            ministryId: req.user.ministryId || null,
+            currentStatus: breakType,
+            activeTimelineId: timelineEntry._id,
+          },
         },
-      },
-      { upsert: true, new: true }
-    );
+        { upsert: true, new: true }
+      ),
+      User.findByIdAndUpdate(userId, { currentStatus: breakType }),
+    ]);
 
     res.status(201).json({
       success: true,
@@ -298,6 +301,7 @@ export const resumeWork = async (req, res, next) => {
         durationSeconds,
         resetStatusOnLifetime: true,
       }),
+      User.findByIdAndUpdate(userId, { currentStatus: 'available' }),
     ]);
 
     res.status(200).json({
@@ -315,34 +319,6 @@ export const resumeWork = async (req, res, next) => {
         endedAt: closedBreak.endedAt,
         durationSeconds,
         completionType,
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * GET /api/user-status/current
- * Returns ONLY live availability status and active countdown timer (no summary stats).
- */
-export const getCurrentStatus = async (req, res, next) => {
-  try {
-    const userId = req.user.id || req.user._id;
-
-    const [lifetimeSummary, activeBreak] = await Promise.all([
-      UserTimelineSummary.findOne({ userId, periodType: 'lifetime', periodKey: 'all' }).lean(),
-      UserTimeline.findOne({ userId, endedAt: null }).lean(),
-    ]);
-
-    const now = new Date();
-    const currentStatus = activeBreak ? activeBreak.breakType : lifetimeSummary?.currentStatus || 'available';
-
-    res.status(200).json({
-      success: true,
-      data: {
-        currentStatus,
-        activeBreak: serializeActiveBreak(activeBreak, now),
       },
     });
   } catch (error) {
@@ -523,27 +499,6 @@ const verifyTargetUserScope = async (requestingUser, targetUserId) => {
   }
 
   return { targetUser };
-};
-
-/**
- * GET /api/user-status/summary
- * Direct O(1) lookup from UserTimelineSummary with period, date, and category filters.
- */
-export const getUserTimelineSummary = async (req, res, next) => {
-  try {
-    const userId = req.user.id || req.user._id;
-    const result = await fetchFormattedSummary(userId, req.query);
-    if (result.errorStatus) {
-      return res.status(result.errorStatus).json({ success: false, message: result.errorMessage });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: result.data,
-    });
-  } catch (error) {
-    next(error);
-  }
 };
 
 /**

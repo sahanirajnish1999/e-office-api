@@ -1,11 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import mongoose from 'mongoose';
 import nodemailer from 'nodemailer';
 import { appConfig } from '../config/app.config.js';
-import { EmailTemplate } from '../models/email.template.model.js';
 import { renderTemplateString } from './email.template.util.js';
-import { htmlToPlainText } from './html.sanitizer.util.js';
 
 let transporter = null;
 
@@ -16,25 +13,7 @@ const DEFAULT_TEMPLATE_FILES = {
   signature_otp: 'signature-otp.html',
 };
 
-const loadTemplateForEvent = async (eventKey) => {
-  try {
-    if (mongoose.connection?.readyState === 1) {
-      const customTemplate = await EmailTemplate.findOne({ eventKey, isActive: true }).lean();
-      if (customTemplate?.htmlFilePath) {
-        const absPath = path.resolve(process.cwd(), customTemplate.htmlFilePath);
-        if (fs.existsSync(absPath)) {
-          return {
-            subject: customTemplate.subject,
-            html: fs.readFileSync(absPath, 'utf8'),
-            text: customTemplate.textContent || '',
-          };
-        }
-      }
-    }
-  } catch (err) {
-    console.warn(`Failed to load custom template for ${eventKey}, falling back to default:`, err.message);
-  }
-
+const loadTemplateForEvent = (eventKey) => {
   const defaultFile = DEFAULT_TEMPLATE_FILES[eventKey];
   if (defaultFile) {
     const defaultPath = path.resolve(process.cwd(), 'src/templates/emails', defaultFile);
@@ -127,7 +106,7 @@ export const sendPasswordResetEmail = async (email, resetToken, host, context = 
     'sender-user-name': context.senderUserName || 'Enterprise Management System',
   };
 
-  const loaded = await loadTemplateForEvent('password_reset');
+  const loaded = loadTemplateForEvent('password_reset');
   const subject = loaded?.subject
     ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
     : 'Password Reset Verification';
@@ -166,7 +145,7 @@ export const sendEmailChangeNotification = async (
     'sender-user-name': context.senderUserName || 'Super Admin',
   };
 
-  const loaded = await loadTemplateForEvent('email_change');
+  const loaded = loadTemplateForEvent('email_change');
   const subject = loaded?.subject
     ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
     : `Email Change Request ${statusLabel}`;
@@ -206,13 +185,13 @@ export const sendAccountCreatedEmail = async ({
     'sender-user-name': senderUserName || 'Enterprise Management System',
   };
 
-  const loaded = await loadTemplateForEvent('account_created');
+  const loaded = loadTemplateForEvent('account_created');
   const subject = loaded?.subject
     ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
     : 'Your Account Has Been Created - Login Credentials';
   const html = loaded?.html
     ? renderTemplateString(loaded.html, variables, { escapeHtmlValues: true })
-    : htmlToPlainText('');
+    : '';
   const text = loaded?.text
     ? renderTemplateString(loaded.text, variables, { escapeHtmlValues: false })
     : `Hello ${name || 'User'},\n\nYour account has been created successfully.\n\nHere are your login credentials:\nUser ID: ${displayUserId}\nLogin Email: ${email}\nPassword: ${password}\nRole: ${role || 'User'}${departmentName ? `\nDepartment: ${departmentName}` : ''}\n\nPlease keep your credentials secure and change your password after initial login.\n\nBest regards,\nEnterprise Management System`;
@@ -237,7 +216,7 @@ export const sendSignatureOtpEmail = async (
     'sender-user-name': context.senderUserName || 'Enterprise Management System',
   };
 
-  const loaded = await loadTemplateForEvent('signature_otp');
+  const loaded = loadTemplateForEvent('signature_otp');
   const subject = loaded?.subject
     ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
     : `Digital Signature Verification OTP - ${documentTitle}`;

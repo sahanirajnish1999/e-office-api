@@ -1,0 +1,112 @@
+export const DOCUMENT_OPTIONS = Object.freeze({
+  language: [
+    { name: 'English', value: 'english' },
+    { name: 'Hindi', value: 'hindi' },
+    { name: 'Marathi', value: 'marathi' },
+    { name: 'Tamil', value: 'tamil' },
+    { name: 'Telugu', value: 'telugu' },
+    { name: 'Bengali', value: 'bengali' },
+    { name: 'Gujarati', value: 'gujarati' },
+    { name: 'Kannada', value: 'kannada' },
+    { name: 'Malayalam', value: 'malayalam' },
+    { name: 'Punjabi', value: 'punjabi' },
+    { name: 'Urdu', value: 'urdu' },
+    { name: 'Regional / Other', value: 'regional-other' },
+  ],
+  forms_of_communication: [
+    { name: 'Letter', value: 'letter' },
+    { name: 'Meeting Notice', value: 'meeting-notice' },
+    { name: 'DO Letter', value: 'do-letter' },
+    { name: 'Email', value: 'email' },
+    { name: 'Office Memorandum', value: 'office-memorandum' },
+    { name: 'Circular', value: 'circular' },
+    { name: 'Order', value: 'order' },
+    { name: 'Notification', value: 'notification' },
+  ],
+  delivery_mode: [
+    { name: 'By Hand', value: 'by-hand' },
+    { name: 'Speed Post', value: 'speed-post' },
+    { name: 'Registered Post', value: 'registered-post' },
+    { name: 'Courier', value: 'courier' },
+    { name: 'Email', value: 'email' },
+    { name: 'Fax', value: 'fax' },
+    { name: 'Online Portal', value: 'online-portal' },
+  ],
+  mode: [
+    { name: 'Physical', value: 'physical' },
+    { name: 'Electronic', value: 'electronic' },
+    { name: 'Both', value: 'both' },
+  ],
+  sender_type: [
+    { name: 'Ministry', value: 'ministry' },
+    { name: 'Department', value: 'department' },
+    { name: 'State Government', value: 'state-government' },
+    { name: 'VIP', value: 'vip' },
+    { name: 'Public', value: 'public' },
+    { name: 'Autonomous Body', value: 'autonomous-body' },
+    { name: 'Private Organization', value: 'private-organization' },
+  ],
+  vip: [
+    { name: 'PMO', value: 'pmo' },
+    { name: 'Hon. Minister', value: 'hon-minister' },
+    { name: 'Member of Parliament (MP)', value: 'mp' },
+    { name: 'Member of Legislative Assembly (MLA)', value: 'mla' },
+    { name: 'Chief Minister', value: 'chief-minister' },
+    { name: 'Governor', value: 'governor' },
+    { name: 'Cabinet Secretary', value: 'cabinet-secretary' },
+  ],
+  main_category: [
+    { name: 'Administration', value: 'administration' },
+    { name: 'Finance & Budget', value: 'finance-budget' },
+    { name: 'Infrastructure', value: 'infrastructure' },
+    { name: 'Human Resources', value: 'human-resources' },
+    { name: 'Legal & Vigilance', value: 'legal-vigilance' },
+    { name: 'IT & Digital', value: 'it-digital' },
+    { name: 'Policy & Planning', value: 'policy-planning' },
+    { name: 'Public Grievance', value: 'public-grievance' },
+  ],
+  sub_category: [
+    { name: 'Track Modernization', value: 'track-modernization', mainCategory: 'infrastructure' },
+    { name: 'Station Redevelopment', value: 'station-redevelopment', mainCategory: 'infrastructure' },
+    { name: 'Capital Expenditure', value: 'capital-expenditure', mainCategory: 'finance-budget' },
+    { name: 'Audit & Accounts', value: 'audit-accounts', mainCategory: 'finance-budget' },
+    { name: 'Recruitment & Posting', value: 'recruitment-posting', mainCategory: 'human-resources' },
+    { name: 'Transfer & Training', value: 'transfer-training', mainCategory: 'human-resources' },
+    { name: 'General Correspondence', value: 'general-correspondence', mainCategory: 'administration' },
+    { name: 'E-Governance', value: 'e-governance', mainCategory: 'it-digital' },
+    { name: 'RTI & Court Matters', value: 'rti-court-matters', mainCategory: 'legal-vigilance' },
+    { name: 'Citizen Representation', value: 'citizen-representation', mainCategory: 'public-grievance' },
+  ],
+});
+
+export const DOCUMENT_OPTION_TYPES = Object.freeze(Object.keys(DOCUMENT_OPTIONS));
+
+const OPTION_TYPE_ALIASES = {
+  language: 'language',
+  languages: 'language',
+  formsofcommunication: 'forms_of_communication',
+  forms_of_communication: 'forms_of_communication',
+  'forms-of-communication': 'forms_of_communication',
+  deliverymode: 'delivery_mode',
+  delivery_mode: 'delivery_mode',
+  'delivery-mode': 'delivery_mode',
+  mode: 'mode',
+  sendertype: 'sender_type',
+  sender_type: 'sender_type',
+  'sender-type': 'sender_type',
+  vip: 'vip',
+  viplist: 'vip',
+  vip_list: 'vip',
+  maincategory: 'main_category',
+  main_category: 'main_category',
+  'main-category': 'main_category',
+  subcategory: 'sub_category',
+  sub_category: 'sub_category',
+  'sub-category': 'sub_category',
+};
+
+export const normalizeOptionType = (raw) => {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase().replace(/\s+/g, '_');
+  return OPTION_TYPE_ALIASES[cleaned] || null;
+};

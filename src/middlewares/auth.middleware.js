@@ -1,5 +1,6 @@
 import { verifyToken } from '../utils/token.util.js';
 import { User } from '../models/user.model.js';
+import { checkUserAvailability } from './availability.middleware.js';
 
 export const authenticateToken = async (req, res, next) => {
   const authHeader = req.headers['authorization'];
@@ -23,8 +24,8 @@ export const authenticateToken = async (req, res, next) => {
   }
 
   try {
-    // Database query ensures freshest status, role, and granular permissions
-    const user = await User.findById(decoded.id);
+    // Database query ensures freshest status, role, availability status, and granular permissions
+    const user = await User.findById(decoded.id).select('+currentStatus');
 
     if (!user) {
       return res.status(401).json({
@@ -41,7 +42,7 @@ export const authenticateToken = async (req, res, next) => {
     }
 
     req.user = user;
-    next();
+    return checkUserAvailability(req, res, next);
   } catch (error) {
     next(error);
   }

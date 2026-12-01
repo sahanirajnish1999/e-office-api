@@ -111,6 +111,13 @@ const userSchema = new mongoose.Schema(
       type: Date,
       select: false,
     },
+    currentStatus: {
+      type: String,
+      enum: ['available', 'busy', 'meeting', 'tea_break', 'lunch_break', 'others'],
+      default: 'available',
+      select: false,
+      index: true,
+    },
   },
   {
     timestamps: true,
@@ -120,6 +127,7 @@ const userSchema = new mongoose.Schema(
         delete ret.password;
         delete ret.passwordResetToken;
         delete ret.passwordResetExpires;
+        delete ret.currentStatus;
         delete ret.__v;
         // Expose joinedDate from createdAt
         if (ret.createdAt) {

@@ -4,8 +4,6 @@ import { authorizeRoles } from '../middlewares/role.middleware.js';
 import {
   startBreak,
   resumeWork,
-  getCurrentStatus,
-  getUserTimelineSummary,
   getUserTimeline,
   getUserTimelineById,
   getUserSummaryById,
@@ -19,8 +17,6 @@ router.use(authenticateToken);
 // Self status & timeline tracking
 router.post('/break/start', startBreak);
 router.post('/break/resume', resumeWork);
-router.get('/current', getCurrentStatus);
-router.get('/summary', getUserTimelineSummary);
 router.get('/timeline', getUserTimeline);
 
 // Admin team & user-specific timeline/summary visibility (role-scoped)
