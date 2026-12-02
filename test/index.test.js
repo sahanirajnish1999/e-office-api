@@ -4413,12 +4413,12 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     UserTimelineSummary.findOneAndUpdate = origSumFindOneAndUpdate;
   });
 
-  it('enforces super_admin, ministry_admin, and department_admin scoping for getUserTimelineById and getUserSummaryById', async () => {
+  it('enforces super_admin, ministry_admin, department_admin, and employee scoping for getUserTimeline (?userId) and getUserSummaryById', async () => {
     const { User } = await import('../src/models/user.model.js');
     const { UserTimeline } = await import('../src/models/user.timeline.model.js');
     const { UserTimelineSummary } = await import('../src/models/user.timeline.summary.model.js');
     const {
-      getUserTimelineById,
+      getUserTimeline,
       getUserSummaryById,
     } = await import('../src/controllers/user.status.controller.js');
 
@@ -4524,9 +4524,9 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
       },
     };
 
-    // 1. super_admin can inspect any user's timeline and summary
-    await getUserTimelineById(
-      { params: { userId: empFinId }, query: { range: 'today' }, user: { role: 'super_admin' } },
+    // 1. super_admin can inspect any user's timeline (?userId) and summary
+    await getUserTimeline(
+      { query: { range: 'today', userId: empFinId }, user: { role: 'super_admin' } },
       mockRes,
       () => {}
     );
@@ -4555,10 +4555,9 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(responseData.data.lifetime.categoryStats.meeting.count, 1);
 
-    await getUserTimelineById(
+    await getUserTimeline(
       {
-        params: { userId: empFinId },
-        query: {},
+        query: { userId: empFinId },
         user: { role: 'ministry_admin', ministryId: ministryA },
       },
       mockRes,
@@ -4567,16 +4566,16 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     assert.strictEqual(statusCode, 403);
 
     // 3. department_admin can view employees in own department, blocked for other depts or non-employees
-    await getUserTimelineById(
+    await getUserTimeline(
       {
-        params: { userId: empEngId },
-        query: {},
+        query: { userId: empEngId },
         user: { role: 'department_admin', departmentId: deptEng },
       },
       mockRes,
       () => {}
     );
     assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.user.employeeId, 'MOR/ENG/001');
     assert.strictEqual(responseData.data.length, 1);
 
     await getUserSummaryById(
@@ -4590,16 +4589,38 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
     );
     assert.strictEqual(statusCode, 403);
 
-    await getUserTimelineById(
+    await getUserTimeline(
       {
-        params: { userId: deptAdminId },
-        query: {},
+        query: { userId: deptAdminId },
         user: { role: 'department_admin', departmentId: deptEng },
       },
       mockRes,
       () => {}
     );
     assert.strictEqual(statusCode, 403);
+
+    // 4. employee cannot query another user's timeline via ?userId (403), but can view own without userId
+    await getUserTimeline(
+      {
+        query: { userId: empFinId },
+        user: { id: empEngId, role: 'employee' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    await getUserTimeline(
+      {
+        query: { range: 'today' },
+        user: { id: empEngId, role: 'employee' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.user, undefined);
+    assert.strictEqual(responseData.data.length, 1);
 
     // Restore stubs
     User.findById = origUserFindById;
