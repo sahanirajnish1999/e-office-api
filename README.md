@@ -35,105 +35,110 @@ A modular Express.js & MongoDB (Mongoose) backend implementing a **Ministry → 
 
 ## Project Structure
 
+Following the **dot-separated lowercase naming convention**:
+
 ```text
 .
-├── .env
-├── .env.example
+├── .env                                       # Local environment variables (gitignored)
+├── .env.example                               # Sample environment configuration
 ├── .gitignore
 ├── package.json
-├── postman_collection.json                 # Updated Postman v2.1 collection
+├── package-lock.json
+├── postman_collection.json                    # Ready-to-import Postman v2.1 collection
 ├── README.md
 ├── test/
-│   └── index.test.js                       # Node native test suite (`node --test`)
-├── uploads/                                # Document-scoped uploaded files
+│   └── index.test.js                          # Node native test suite (`node --test`)
+├── uploads/
+│   └── uploaded-files/                        # Document-scoped uploads (<documentId>/files|logo|replica/)
 └── src/
-    ├── app.js                              # Express setup, comment-safe JSON parser & error middleware
-    ├── server.js                           # Server bootstrap & MongoDB connection
     ├── config/
-    │   ├── app.config.js                   # Environment configuration
-    │   ├── db.config.js                    # Mongoose connection setup
-    │   └── document.options.js             # Static dropdown enums (`{ name, value }`)
-    ├── templates/emails/
-    │   ├── account-created.html
-    │   ├── email-change.html
-    │   ├── password-reset.html
-    │   └── signature-otp.html
+    │   ├── app.config.js                      # App, JWT, SMTP, upload & ID-prefix configuration
+    │   ├── db.config.js                       # Mongoose connection bootstrap
+    │   └── document.options.js                # Static dropdown enums (`{ name, value }`)
     ├── controllers/
-    │   ├── auth.controller.js
-    │   ├── department.controller.js
-    │   ├── document.controller.js
-    │   ├── document.file.controller.js
-    │   ├── document.option.controller.js
-    │   ├── document.remark.controller.js
-    │   ├── document.replica.controller.js
-    │   ├── document.signature.controller.js
-    │   ├── document.sticky.controller.js
-    │   ├── document.workflow.status.controller.js
-    │   ├── email.request.controller.js
-    │   ├── employee.controller.js
-    │   ├── mail.controller.js
-    │   ├── ministry.controller.js
-    │   ├── notification.controller.js
-    │   ├── user.controller.js
-    │   ├── user.status.controller.js
-    │   └── virtual.sticky.controller.js
+    │   ├── auth.controller.js                 # Register, login, forgot/reset password
+    │   ├── department.controller.js           # Department CRUD & ministry assignment
+    │   ├── document.controller.js             # Document upload, search, archival, permissions, forwarding & deletions
+    │   ├── document.file.controller.js        # Attached DocumentFile upload, list, review & delete
+    │   ├── document.option.controller.js      # Public static dropdown options endpoint handler
+    │   ├── document.remark.controller.js      # Document remarks CRUD
+    │   ├── document.replica.controller.js     # File replica proposals & admin review
+    │   ├── document.signature.controller.js   # OTP-based digital signature request & review
+    │   ├── document.sticky.controller.js      # Document sticky notes & approval
+    │   ├── document.workflow.status.controller.js # Formal document workflow status tracking
+    │   ├── email.request.controller.js        # Email change requests & Super Admin approval
+    │   ├── employee.controller.js             # Scoped employee onboarding & directory listing
+    │   ├── mail.controller.js                 # Direct email dispatcher
+    │   ├── ministry.controller.js             # Ministry hierarchy CRUD
+    │   ├── notification.controller.js         # Notifications, broadcasts, counts & read receipts
+    │   ├── user.controller.js                 # Profile, dashboard summary, permissions & admin creation
+    │   ├── user.status.controller.js          # Break timer start/resume, unified timeline & team summary
+    │   └── virtual.sticky.controller.js       # Personal virtual sticky notes workspace
     ├── middlewares/
-    │   ├── auth.middleware.js              # JWT Bearer verification & active user check
-    │   ├── document.access.middleware.js   # Ministry/department/permission document guard
-    │   ├── error.middleware.js             # 404, Mongoose 11000/ValidationError & centralized error handler
-    │   ├── permission.middleware.js        # Granular `User.permissions` check
-    │   ├── role.middleware.js              # `authorizeRoles(...)` RBAC guard
-    │   └── upload.middleware.js            # Multer file upload & cleanup on error
+    │   ├── auth.middleware.js                 # JWT Bearer verification & active user guard
+    │   ├── document.access.middleware.js      # Ministry/department/permission document access guard
+    │   ├── error.middleware.js                # 404, MongoDB 11000/ValidationError & centralized error handlers
+    │   ├── permission.middleware.js           # Granular `User.permissions` check
+    │   ├── role.middleware.js                 # `authorizeRoles(...)` RBAC guard
+    │   └── upload.middleware.js               # Multer upload storage & error cleanup
     ├── models/
-    │   ├── department.model.js
-    │   ├── document.contact.model.js
-    │   ├── document.file.model.js
-    │   ├── document.forward.model.js
-    │   ├── document.log.model.js
-    │   ├── document.model.js
-    │   ├── document.permission.model.js
-    │   ├── document.remark.model.js
-    │   ├── document.replica.model.js
-    │   ├── document.signature.model.js
-    │   ├── document.sticky.model.js
-    │   ├── document.workflow.status.model.js
-    │   ├── email.request.model.js
-    │   ├── ministry.model.js
-    │   ├── notification.model.js
-    │   ├── notification.read.model.js
-    │   ├── user.model.js
-    │   ├── user.timeline.model.js
-    │   ├── user.timeline.summary.model.js
-    │   └── virtual.sticky.model.js
+    │   ├── department.model.js                # Department schema (ministry-linked)
+    │   ├── document.contact.model.js          # Isolated sender/contact details (`documentId` unique ref)
+    │   ├── document.file.model.js             # Multi-file attachments & approval state
+    │   ├── document.forward.model.js          # Forwarding custody lifecycle (`draft`/`sent`/`recalled`/`received`)
+    │   ├── document.log.model.js              # Immutable document activity audit log
+    │   ├── document.model.js                  # Core document governance & correspondence metadata schema
+    │   ├── document.permission.model.js       # Per-user document access permissions (Pattern B)
+    │   ├── document.remark.model.js           # Document remarks schema
+    │   ├── document.replica.model.js          # Proposed document replicas schema
+    │   ├── document.signature.model.js        # Digital signature OTP & verification audit schema
+    │   ├── document.sticky.model.js           # Document-attached sticky notes schema
+    │   ├── document.workflow.status.model.js  # Document workflow status history & physical file receipt
+    │   ├── email.request.model.js             # Pending/reviewed email change requests schema
+    │   ├── ministry.model.js                  # Ministry top-level hierarchy schema
+    │   ├── notification.model.js              # Broadcast & targeted notifications schema
+    │   ├── notification.read.model.js         # Per-user notification read receipts schema
+    │   ├── user.model.js                      # User account, RBAC, permissions, hidden `currentStatus` & phone index
+    │   ├── user.timeline.model.js             # Individual break/status session logs (`UserTimeline`)
+    │   ├── user.timeline.summary.model.js     # Pre-computed daily & lifetime category rollups (`UserTimelineSummary`)
+    │   └── virtual.sticky.model.js            # Personal virtual sticky notes schema
     ├── routes/
-    │   ├── api.routes.js                   # Master `/api` router
-    │   ├── auth.routes.js                  # `/api/auth`
-    │   ├── department.routes.js            # `/api/departments`
-    │   ├── document.option.routes.js       # `/api/document-options` (public)
-    │   ├── document.routes.js              # `/api/documents`
-    │   ├── document.signature.routes.js    # `/api/documents/:id/signatures`
-    │   ├── document.sticky.routes.js       # `/api/stickies`
+    │   ├── api.routes.js                      # Master `/api` router mount
+    │   ├── auth.routes.js                     # `/api/auth`
+    │   ├── department.routes.js               # `/api/departments`
+    │   ├── document.option.routes.js          # `/api/document-options` (public)
+    │   ├── document.routes.js                 # `/api/documents`
+    │   ├── document.signature.routes.js       # `/api/documents/:id/signatures`
+    │   ├── document.sticky.routes.js          # `/api/stickies`
     │   ├── document.workflow.status.routes.js # `/api/document-statuses`
-    │   ├── email.request.routes.js         # `/api/email-requests`
-    │   ├── employee.routes.js              # `/api/employees`
-    │   ├── mail.routes.js                  # `/api/mail`
-    │   ├── ministry.routes.js              # `/api/ministries`
-    │   ├── notification.routes.js          # `/api/notifications`
-    │   ├── user.routes.js                  # `/api/users`
-    │   ├── user.status.routes.js           # `/api/user-status`
-    │   └── virtual.sticky.routes.js        # `/api/virtual-stickies`
-    └── utils/
-        ├── crypto.util.js
-        ├── database.util.js
-        ├── document.logger.js
-        ├── document.util.js
-        ├── email.template.util.js
-        ├── file.util.js
-        ├── mail.util.js
-        ├── pagination.util.js
-        ├── token.util.js
-        ├── user.util.js
-        └── validator.util.js
+    │   ├── email.request.routes.js            # `/api/email-requests`
+    │   ├── employee.routes.js                 # `/api/employees`
+    │   ├── mail.routes.js                     # `/api/mail`
+    │   ├── ministry.routes.js                 # `/api/ministries`
+    │   ├── notification.routes.js             # `/api/notifications`
+    │   ├── user.routes.js                     # `/api/users`
+    │   ├── user.status.routes.js              # `/api/user-status`
+    │   └── virtual.sticky.routes.js           # `/api/virtual-stickies`
+    ├── templates/
+    │   └── emails/                            # Static HTML email templates
+    │       ├── account-created.html
+    │       ├── email-change.html
+    │       ├── password-reset.html
+    │       └── signature-otp.html
+    ├── utils/
+    │   ├── crypto.util.js                     # Secure random token generator & SHA-256 hasher
+    │   ├── database.util.js                   # MongoDB connection helper
+    │   ├── document.logger.js                 # Audit log writer helper
+    │   ├── document.util.js                   # Sequential file number generator (`PREFIX/CODE/YEAR/F-###`)
+    │   ├── email.template.util.js             # Static HTML template loader & HTML-escaped placeholder renderer
+    │   ├── file.util.js                       # Document folder file mover & cleanup utilities
+    │   ├── mail.util.js                       # Nodemailer SMTP/Ethereal transport & email dispatchers
+    │   ├── pagination.util.js                 # Shared `page`/`pageSize` extraction & response formatter
+    │   ├── token.util.js                      # JWT signing & verification helpers
+    │   ├── user.util.js                       # Sequential employee ID generator (`PREFIX/CODE/001`)
+    │   └── validator.util.js                  # Email, phone (10-digit/E.164) & ObjectId validators
+    ├── app.js                                 # Express app, comment-safe JSON parser & error middleware
+    └── server.js                              # HTTP server startup & DB initialization
 ```
 
 ---
