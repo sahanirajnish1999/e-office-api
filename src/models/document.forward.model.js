@@ -38,9 +38,29 @@ const documentForwardSchema = new mongoose.Schema(
     },
     priority: {
       type: String,
-      enum: ['routine', 'urgent', 'immediate'],
+      enum: ['routine', 'urgent', 'immediate', 'most_immediate', 'out_today'],
       default: 'routine',
     },
+    action: {
+      type: String,
+      enum: ['', 'approval_for_closure', 'approved', 'approved_for_closure', 'for_approval', 'forward'],
+      default: '',
+      index: true,
+    },
+    dueDate: {
+      type: Date,
+      default: null,
+    },
+    notifyThrough: {
+      email: { type: Boolean, default: false },
+      sms: { type: Boolean, default: false },
+    },
+    intimateTo: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
     accessControl: {
       type: String,
       enum: ['general', 'restricted', 'confidential', 'secret'],

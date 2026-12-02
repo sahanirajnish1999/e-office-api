@@ -77,6 +77,20 @@ export const DOCUMENT_OPTIONS = Object.freeze({
     { name: 'RTI & Court Matters', value: 'rti-court-matters', mainCategory: 'legal-vigilance' },
     { name: 'Citizen Representation', value: 'citizen-representation', mainCategory: 'public-grievance' },
   ],
+  priority: [
+    { name: 'Routine', value: 'routine' },
+    { name: 'Urgent', value: 'urgent' },
+    { name: 'Immediate', value: 'immediate' },
+    { name: 'Most Immediate', value: 'most_immediate' },
+    { name: 'Out Today', value: 'out_today' },
+  ],
+  forward_action: [
+    { name: 'Approval for Closure', value: 'approval_for_closure' },
+    { name: 'Approved', value: 'approved' },
+    { name: 'Approved for Closure', value: 'approved_for_closure' },
+    { name: 'For Approval', value: 'for_approval' },
+    { name: 'Forward', value: 'forward' },
+  ],
 });
 
 export const DOCUMENT_OPTION_TYPES = Object.freeze(Object.keys(DOCUMENT_OPTIONS));
@@ -103,6 +117,12 @@ const OPTION_TYPE_ALIASES = {
   subcategory: 'sub_category',
   sub_category: 'sub_category',
   'sub-category': 'sub_category',
+  priority: 'priority',
+  priorities: 'priority',
+  forwardaction: 'forward_action',
+  forward_action: 'forward_action',
+  'forward-action': 'forward_action',
+  action: 'forward_action',
 };
 
 export const normalizeOptionType = (raw) => {

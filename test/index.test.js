@@ -25,7 +25,7 @@ import { checkPermission } from '../src/middlewares/permission.middleware.js';
 import { sendAccountCreatedEmail, sendSignatureOtpEmail } from '../src/utils/mail.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../src/utils/file.util.js';
 import { listDepartments, updateDepartment, deleteDepartment, getDepartmentById as getDeptById } from '../src/controllers/department.controller.js';
-import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary } from '../src/controllers/user.controller.js';
+import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary, superAdminUpdatePermissions } from '../src/controllers/user.controller.js';
 import { getAllDocumentLogs, getDocumentById, searchAndListDocuments, listDocumentPermissions, getMyDocumentCounts, searchAndListDocumentsAlphabetical, archiveDocument, listArchivedDocuments, forwardDocument, sendDraftForward, resendForward, recallForward, receiveForward, getPendingReceiptForwards } from '../src/controllers/document.controller.js';
 import { generateNextEmployeeId, createEmployee, listEmployees } from '../src/controllers/employee.controller.js';
 import { listReplicas } from '../src/controllers/document.replica.controller.js';
@@ -4840,6 +4840,8 @@ describe('Document Dropdown Options (Static Enum Config)', () => {
     assert.ok(DOCUMENT_OPTION_TYPES.includes('vip'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('main_category'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('sub_category'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('priority'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('forward_action'));
 
     let statusCode = 0;
     let responseData = null;
@@ -4889,5 +4891,819 @@ describe('Document Dropdown Options (Static Enum Config)', () => {
     getDocumentOptions({ query: { optionType: 'invalid_type' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 400);
     assert.strictEqual(responseData.success, false);
+  });
+});
+
+describe('e-Office Receipt, File Create, Sticky Lock & Forward Options', () => {
+  it('supports description-only File Create, green sticky edit/lock on forward, and Receipt -> TOC attach / create-file', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { DocumentForward } = await import('../src/models/document.forward.model.js');
+    const { DocumentContact } = await import('../src/models/document.contact.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentLog } = await import('../src/models/document.log.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { User } = await import('../src/models/user.model.js');
+    const { Notification } = await import('../src/models/notification.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const {
+      createDocument,
+      forwardDocument,
+      attachReceiptsToFile,
+    } = await import('../src/controllers/document.controller.js');
+    const { updateSticky, deleteSticky } = await import(
+      '../src/controllers/document.sticky.controller.js'
+    );
+    const {
+      createReceipt,
+      createFileFromReceipt,
+    } = await import('../src/controllers/receipt.controller.js');
+
+    const origDeptFindById = Department.findById;
+    const origDocFindOne = Document.findOne;
+    const origDocCreate = Document.create;
+    const origPermInsertMany = DocumentPermission.insertMany;
+    const origPermCreate = DocumentPermission.create;
+    const origLogCreate = DocumentLog.create;
+    const origStickyFindById = DocumentSticky.findById;
+    const origStickyFindByIdAndDelete = DocumentSticky.findByIdAndDelete;
+    const origStickyUpdateMany = DocumentSticky.updateMany;
+    const origFwdFindOne = DocumentForward.findOne;
+    const origFwdCreate = DocumentForward.create;
+    const origFwdFindById = DocumentForward.findById;
+    const origUserFindById = User.findById;
+    const origNotifCreate = Notification.create;
+    const origContactCreate = DocumentContact.create;
+    const origContactFindOne = DocumentContact.findOne;
+    const origReceiptFindOne = Receipt.findOne;
+    const origReceiptCreate = Receipt.create;
+    const origReceiptFind = Receipt.find;
+    const origReceiptUpdateMany = Receipt.updateMany;
+    const origReceiptFindById = Receipt.findById;
+
+    const deptId = '650c1f1e1f1e1f1e1f1e2001';
+    const userId = '650c1f1e1f1e1f1e1f1e1001';
+    const targetUserId = '650c1f1e1f1e1f1e1f1e1002';
+
+    Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+    User.findById = (id) => ({
+      populate: async () => ({
+        _id: id,
+        name: 'Ramesh AD',
+        employeeId: 'MOR/ENG/002',
+        departmentId: { _id: deptId, name: 'Engineering', code: 'ENG' },
+      }),
+    });
+    Document.findOne = async () => null;
+    Document.create = async (data) => ({ ...data, toObject: () => ({ ...data }) });
+    DocumentPermission.insertMany = async () => [];
+    DocumentPermission.create = async (d) => d;
+    DocumentLog.create = async (d) => d;
+    Notification.create = async (d) => d;
+    DocumentContact.create = async (d) => ({ _id: '650c1f1e1f1e1f1e1f1e8801', ...d });
+    DocumentContact.findOne = () => ({ lean: async () => null });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    // 1. File Create using description + nature + fileType + remarks + references + most_immediate priority (no title needed)
+    await createDocument(
+      {
+        body: {
+          description: 'Track Electrification Estimate',
+          nature: 'electronic',
+          fileType: 'non_sfs',
+          priority: 'most_immediate',
+          remarks: 'Opening estimate file',
+          previousReferences: ['MOR/ENG/2025/F-009'],
+          laterReferences: [],
+          mainCategory: 'Infrastructure',
+          language: 'English',
+          departmentId: deptId,
+          fileNumber: 'MOR/ENG/2026/F-050',
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.title, 'Track Electrification Estimate');
+    assert.strictEqual(responseData.data.subject, 'Track Electrification Estimate');
+    assert.strictEqual(responseData.data.mode, 'electronic');
+    assert.strictEqual(responseData.data.fileType, 'non_sfs');
+    assert.strictEqual(responseData.data.priority, 'most_immediate');
+    assert.deepStrictEqual(responseData.data.previousReferences, ['MOR/ENG/2025/F-009']);
+
+    const createdDoc = responseData.data;
+
+    // 2. Green Sticky edit works while unlocked, then auto-locks once forwarded as 'sent'
+    const greenSticky = {
+      _id: '650c1f1e1f1e1f1e1f1e7101',
+      documentId: createdDoc._id,
+      userId,
+      createdBy: userId,
+      color: 'green',
+      note: 'Initial green note',
+      isLocked: false,
+      lockedAt: null,
+      save: async () => greenSticky,
+    };
+    DocumentSticky.findById = async () => greenSticky;
+    DocumentSticky.findByIdAndDelete = async () => greenSticky;
+    DocumentSticky.updateMany = async (q, update) => {
+      if (update?.$set?.isLocked) {
+        greenSticky.isLocked = true;
+        greenSticky.lockedAt = update.$set.lockedAt;
+      }
+      return { modifiedCount: 1 };
+    };
+
+    await updateSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        body: { note: 'Edited green note before send' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(greenSticky.note, 'Edited green note before send');
+
+    // Forward document with new Send options (action, dueDate, notifyThrough, intimateTo, out_today)
+    DocumentForward.findOne = async () => null;
+    DocumentForward.create = async (d) => ({ _id: '650c1f1e1f1e1f1e1f1e6101', ...d });
+    DocumentForward.findById = () => ({
+      populate: () => ({
+        populate: () => ({
+          populate: async () => null,
+        }),
+      }),
+    });
+
+    await forwardDocument(
+      {
+        document: createdDoc,
+        body: {
+          targetUserId,
+          priority: 'Out Today',
+          action: 'Approved for Closure',
+          dueDate: '2026-12-20',
+          notifyThrough: { email: true, sms: true },
+          intimateTo: [userId],
+          remarks: 'Approved and sent',
+          status: 'sent',
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.priority, 'out_today');
+    assert.strictEqual(responseData.data.action, 'approved_for_closure');
+    assert.strictEqual(responseData.data.notifyThrough.email, true);
+    assert.strictEqual(responseData.data.notifyThrough.sms, true);
+    assert.strictEqual(greenSticky.isLocked, true);
+
+    // Locked green sticky rejects subsequent edit & delete with 403
+    await updateSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        body: { note: 'Attempted edit after send' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    await deleteSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    // 3. Receipt Create + Attach Receipt(s) to File TOC + Create File from Receipt
+    const storedReceipts = [];
+    Receipt.findOne = async () => null;
+    Receipt.create = async (d) => {
+      const rec = {
+        ...d,
+        attachedToFileId: null,
+        save: async () => rec,
+        toObject: () => ({ ...rec }),
+      };
+      storedReceipts.push(rec);
+      return rec;
+    };
+    Receipt.find = (q) => {
+      const matched = storedReceipts.filter((r) =>
+        q._id?.$in?.some((id) => id.toString() === r._id.toString())
+      );
+      return {
+        lean: async () => matched,
+        then: (resolve) => Promise.resolve(matched).then(resolve),
+      };
+    };
+    Receipt.updateMany = async (q, update) => {
+      for (const r of storedReceipts) {
+        if (q._id?.$in?.some((id) => id.toString() === r._id.toString())) {
+          Object.assign(r, update.$set);
+        }
+      }
+      return { modifiedCount: storedReceipts.length };
+    };
+    Receipt.findById = async (id) =>
+      storedReceipts.find((r) => r._id.toString() === id.toString()) || null;
+
+    await createReceipt(
+      {
+        body: {
+          nature: 'electronic',
+          subject: 'Railway Board Sanction Letter',
+          departmentId: deptId,
+          number: 'RB/2026/11',
+          modeNumber: 'SP-9901',
+          contactDetails: {
+            name: 'A. Verma',
+            designation: 'Director',
+            mobile: '9876543210',
+            email: 'verma@gov.in',
+            fax: '011-23380001',
+          },
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.contactDetails.fax, '011-23380001');
+    const r1 = storedReceipts[0];
+
+    await attachReceiptsToFile(
+      {
+        document: createdDoc,
+        body: { receiptIds: [r1._id.toString()], remarks: 'Attached to TOC', markedAs: 'FR' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(r1.status, 'attached');
+    assert.strictEqual(r1.attachedToFileId.toString(), createdDoc._id.toString());
+
+    // Second receipt -> createFileFromReceipt
+    await createReceipt(
+      {
+        body: {
+          subject: 'Zone Budget Proposal',
+          departmentId: deptId,
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    const r2 = storedReceipts[1];
+
+    await createFileFromReceipt(
+      {
+        params: { id: r2._id.toString() },
+        body: { remarks: 'Opened new file directly from receipt' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.document.subject, 'Zone Budget Proposal');
+    assert.strictEqual(r2.status, 'attached');
+
+    // Restore stubs
+    Department.findById = origDeptFindById;
+    Document.findOne = origDocFindOne;
+    Document.create = origDocCreate;
+    DocumentPermission.insertMany = origPermInsertMany;
+    DocumentPermission.create = origPermCreate;
+    DocumentLog.create = origLogCreate;
+    DocumentSticky.findById = origStickyFindById;
+    DocumentSticky.findByIdAndDelete = origStickyFindByIdAndDelete;
+    DocumentSticky.updateMany = origStickyUpdateMany;
+    DocumentForward.findOne = origFwdFindOne;
+    DocumentForward.create = origFwdCreate;
+    DocumentForward.findById = origFwdFindById;
+    User.findById = origUserFindById;
+    Notification.create = origNotifCreate;
+    DocumentContact.create = origContactCreate;
+    DocumentContact.findOne = origContactFindOne;
+    Receipt.findOne = origReceiptFindOne;
+    Receipt.create = origReceiptCreate;
+    Receipt.find = origReceiptFind;
+    Receipt.updateMany = origReceiptUpdateMany;
+    Receipt.findById = origReceiptFindById;
+  });
+});
+
+describe('Optional User Creation Permissions & Validation', () => {
+  it('supports optional validated permissions in createMinistryAdmin, createDepartmentAdmin, and createEmployee', async () => {
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origMinistryFindById = Ministry.findById;
+    const origDeptFindById = Department.findById;
+    const origUserFindOne = User.findOne;
+    const origUserCreate = User.create;
+    const origUserFindById = User.findById;
+    const origUserAggregate = User.aggregate;
+
+    const createdPayloads = [];
+    Ministry.findById = async () => ({ _id: '650c1f1e1f1e1f1e1f1e2001', name: 'Ministry of Railways' });
+    Department.findById = async () => ({
+      _id: '650c1f1e1f1e1f1e1f1e1001',
+      name: 'Engineering',
+      code: 'ENG',
+      ministryId: '650c1f1e1f1e1f1e1f1e2001',
+    });
+    User.findOne = async () => null;
+    User.aggregate = async () => [];
+    User.create = async (doc) => {
+      createdPayloads.push(doc);
+      return { _id: '650c1f1e1f1e1f1e1f1e4099', ...doc };
+    };
+    User.findById = () => ({
+      populate: async () => ({
+        _id: '650c1f1e1f1e1f1e1f1e4099',
+        ...createdPayloads[createdPayloads.length - 1],
+      }),
+    });
+
+    // 1. createMinistryAdmin with optional permissions
+    await createMinistryAdmin(
+      {
+        body: {
+          name: 'Ministry Perm Admin',
+          email: 'min.perm@gov.in',
+          password: 'Password123!',
+          ministryId: '650c1f1e1f1e1f1e1f1e2001',
+          permissions: { canCreateFile: true, canApproveNoting: false },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[0].permissions, {
+      canCreateFile: true,
+      canApproveNoting: false,
+    });
+
+    // 2. createMinistryAdmin rejects unknown permission key with 400
+    await createMinistryAdmin(
+      {
+        body: {
+          name: 'Bad Ministry Admin',
+          email: 'bad.min@gov.in',
+          password: 'Password123!',
+          ministryId: '650c1f1e1f1e1f1e1f1e2001',
+          permissions: { canDoMagic: true },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Invalid permission keys'));
+    assert.ok(Array.isArray(responseData.validKeys));
+
+    // 3. createDepartmentAdmin with valid partial permissions & non-boolean rejection
+    await createDepartmentAdmin(
+      {
+        body: {
+          name: 'Dept Perm Admin',
+          email: 'dept.perm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: true, canDeletePermanent: false },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[1].permissions, {
+      canCreateFile: true,
+      canDeletePermanent: false,
+    });
+
+    await createDepartmentAdmin(
+      {
+        body: {
+          name: 'Bad Dept Admin',
+          email: 'bad.dept@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: 'yes' },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('must be a boolean'));
+
+    // 4. createEmployee with omitted permissions (optional) and valid permissions, plus array rejection
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp No Perms',
+          email: 'emp.noperm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(createdPayloads[2].permissions, undefined);
+
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp With Perms',
+          email: 'emp.perm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: true, canUploadDocuments: true },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[3].permissions, {
+      canCreateFile: true,
+      canUploadDocuments: true,
+    });
+
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp Bad Perms',
+          email: 'emp.badperm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: ['canCreateFile'],
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    // 5. superAdminUpdatePermissions rejects invalid keys cleanly via shared helper
+    await superAdminUpdatePermissions(
+      {
+        params: { userId: '650c1f1e1f1e1f1e1f1e4099' },
+        body: { unknownKey: true },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Invalid permission keys'));
+
+    Ministry.findById = origMinistryFindById;
+    Department.findById = origDeptFindById;
+    User.findOne = origUserFindOne;
+    User.create = origUserCreate;
+    User.findById = origUserFindById;
+    User.aggregate = origUserAggregate;
+  });
+});
+
+describe('Document v2 Minimal Create, Stickies & Dedicated DocumentReceipt Attachments', () => {
+  it('creates File v2 with minimal fields, supports 6.6 stickies, and attaches/lists/detaches receiptNumbers with required remark', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentReceipt } = await import('../src/models/document.receipt.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentLog } = await import('../src/models/document.log.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const {
+      createDocumentV2,
+      attachReceiptNumbersToFile,
+      getDocumentReceipts,
+      detachDocumentReceipt,
+    } = await import('../src/controllers/document.controller.js');
+    const { createSticky } = await import('../src/controllers/document.sticky.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origDeptFindById = Department.findById;
+    const origDeptFindOne = Department.findOne;
+    const origDocFindOne = Document.findOne;
+    const origDocCreate = Document.create;
+    const origDocFindById = Document.findById;
+    const origPermInsertMany = DocumentPermission.insertMany;
+    const origLogCreate = DocumentLog.create;
+    const origStickyCreate = DocumentSticky.create;
+    const origDocReceiptFind = DocumentReceipt.find;
+    const origDocReceiptInsertMany = DocumentReceipt.insertMany;
+    const origDocReceiptCount = DocumentReceipt.countDocuments;
+    const origDocReceiptFindOne = DocumentReceipt.findOne;
+    const origReceiptFind = Receipt.find;
+    const origReceiptUpdateMany = Receipt.updateMany;
+    const origReceiptFindById = Receipt.findById;
+
+    const deptId = '650c1f1e1f1e1f1e1f1e2001';
+    const userId = '650c1f1e1f1e1f1e1f1e1001';
+    let createdDoc = null;
+    let permInserted = null;
+    const logs = [];
+    const storedAttachments = [];
+    const matchedReceiptDoc = {
+      _id: '650c1f1e1f1e1f1e1f1e9001',
+      receiptNumber: 'MOR/ENG/2026/R-001',
+      attachedToFileId: null,
+      forwardedToUserId: null,
+      status: 'inbox',
+      save: async function () {
+        return this;
+      },
+    };
+
+    Department.findOne = () => ({
+      sort: () => ({
+        select: async () => ({ _id: deptId }),
+      }),
+    });
+    Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+    Document.findOne = async () => null;
+    Document.create = async (data) => {
+      createdDoc = {
+        _id: new mongoose.Types.ObjectId(),
+        ...data,
+      };
+      return createdDoc;
+    };
+    Document.findById = async () => createdDoc;
+    DocumentPermission.insertMany = async (docs) => {
+      permInserted = docs;
+      return docs;
+    };
+    DocumentLog.create = async (entry) => {
+      logs.push(entry);
+      return entry;
+    };
+    DocumentSticky.create = async (data) => ({
+      _id: new mongoose.Types.ObjectId(),
+      ...data,
+    });
+
+    // 1. Create File v2 with minimal 9 fields (super_admin without explicit departmentId)
+    await createDocumentV2(
+      {
+        body: {
+          title: 'Track Electrification Phase 3',
+          subject: 'OHE Budget Approval',
+          mainCategory: 'Engineering',
+          subCategory: 'Electrification',
+          remark: 'Opened v2 file for testing',
+          previousReferences: ['MOR/ENG/2025/F-088'],
+          laterReferences: ['MOR/ENG/2026/F-099'],
+          language: 'English',
+        },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.title, 'Track Electrification Phase 3');
+    assert.strictEqual(responseData.data.openingRemarks, 'Opened v2 file for testing');
+    assert.strictEqual(responseData.data.mainCategory, 'Engineering');
+    assert.strictEqual(responseData.data.subCategory, 'Electrification');
+    assert.deepStrictEqual(responseData.data.previousReferences, ['MOR/ENG/2025/F-088']);
+    assert.deepStrictEqual(responseData.data.laterReferences, ['MOR/ENG/2026/F-099']);
+    assert.strictEqual(responseData.data.language, 'English');
+    assert.ok(responseData.data.fileNumber.startsWith('MOR/ENG/'));
+    assert.ok(Array.isArray(permInserted) && permInserted.length === 1);
+    assert.strictEqual(logs[0].action, 'File Created');
+
+    // 2. Add 6.6 sticky note to this File v2 document
+    await createSticky(
+      {
+        params: { id: createdDoc._id.toString() },
+        body: { color: 'green', note: 'Approved for next stage', pageNumber: 1 },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.color, 'green');
+    assert.strictEqual(responseData.data.documentId.toString(), createdDoc._id.toString());
+
+    // 3. Dedicated DocumentReceipt attachment requires remark
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptNumbers: ['MOR/ENG/2026/R-001'], remark: '   ' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Remark is required'));
+
+    DocumentReceipt.find = (q) => {
+      if (q && q.receiptNumber && q.receiptNumber.$in) {
+        const matched = storedAttachments.filter(
+          (a) => a.status === 'attached' && q.receiptNumber.$in.includes(a.receiptNumber)
+        );
+        return matched;
+      }
+      const list = storedAttachments.filter(
+        (a) => !q.status || a.status === q.status
+      );
+      return {
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              populate: () => ({
+                populate: () => ({
+                  lean: async () => list,
+                }),
+              }),
+            }),
+          }),
+        }),
+      };
+    };
+    DocumentReceipt.insertMany = async (docs) => {
+      const inserted = docs.map((d) => ({
+        _id: new mongoose.Types.ObjectId(),
+        ...d,
+        save: async function () {
+          return this;
+        },
+      }));
+      storedAttachments.push(...inserted);
+      return inserted;
+    };
+    DocumentReceipt.countDocuments = async (q) =>
+      storedAttachments.filter((a) => !q.status || a.status === q.status).length;
+    DocumentReceipt.findOne = async (q) =>
+      storedAttachments.find(
+        (a) => a._id.toString() === q._id.toString() && a.status === q.status
+      ) || null;
+    Receipt.find = async () => [matchedReceiptDoc];
+    Receipt.updateMany = async (q, u) => {
+      Object.assign(matchedReceiptDoc, u.$set);
+      return { modifiedCount: 1 };
+    };
+    Receipt.findById = async () => matchedReceiptDoc;
+
+    // Attach 1 existing receipt number + 1 standalone receipt number
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: {
+          receiptNumbers: ['MOR/ENG/2026/R-001', 'EXT/2026/R-999'],
+          remark: 'Attached both sanction and external receipts',
+          markedAs: 'FR',
+        },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(storedAttachments.length, 2);
+    assert.strictEqual(storedAttachments[0].receiptId, matchedReceiptDoc._id);
+    assert.strictEqual(storedAttachments[1].receiptId, null);
+    assert.strictEqual(storedAttachments[1].receiptNumber, 'EXT/2026/R-999');
+    assert.strictEqual(matchedReceiptDoc.status, 'attached');
+
+    // Duplicate active receiptNumber on same file returns 409
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptNumbers: ['MOR/ENG/2026/R-001'], remark: 'Duplicate attempt' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 409);
+
+    // 4. List attached receipts
+    await getDocumentReceipts(
+      {
+        document: createdDoc,
+        query: { page: '1', pageSize: '10' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.length, 2);
+
+    // 5. Detach receipt number restores unlinked Receipt status
+    await detachDocumentReceipt(
+      {
+        document: createdDoc,
+        params: { attachmentId: storedAttachments[0]._id.toString() },
+        body: { remark: 'Removed superseded reference' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(storedAttachments[0].status, 'detached');
+    assert.strictEqual(matchedReceiptDoc.attachedToFileId, null);
+    assert.strictEqual(matchedReceiptDoc.status, 'inbox');
+
+    Department.findById = origDeptFindById;
+    Department.findOne = origDeptFindOne;
+    Document.findOne = origDocFindOne;
+    Document.create = origDocCreate;
+    Document.findById = origDocFindById;
+    DocumentPermission.insertMany = origPermInsertMany;
+    DocumentLog.create = origLogCreate;
+    DocumentSticky.create = origStickyCreate;
+    DocumentReceipt.find = origDocReceiptFind;
+    DocumentReceipt.insertMany = origDocReceiptInsertMany;
+    DocumentReceipt.countDocuments = origDocReceiptCount;
+    DocumentReceipt.findOne = origDocReceiptFindOne;
+    Receipt.find = origReceiptFind;
+    Receipt.updateMany = origReceiptUpdateMany;
+    Receipt.findById = origReceiptFindById;
   });
 });

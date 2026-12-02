@@ -11,6 +11,17 @@ const documentSchema = new mongoose.Schema(
       uppercase: true,
       index: true,
     },
+    compNo: {
+      type: String,
+      trim: true,
+      default: '',
+      index: true,
+    },
+    fileType: {
+      type: String,
+      enum: ['non_sfs', 'sfs'],
+      default: 'non_sfs',
+    },
     title: {
       type: String,
       required: [true, 'Document title is required'],
@@ -23,10 +34,27 @@ const documentSchema = new mongoose.Schema(
     },
     priority: {
       type: String,
-      enum: ['routine', 'urgent', 'immediate'],
+      enum: ['routine', 'urgent', 'immediate', 'most_immediate', 'out_today'],
       default: 'routine',
       index: true,
     },
+    openingRemarks: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    previousReferences: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    laterReferences: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
     accessControl: {
       type: String,
       enum: ['general', 'restricted', 'confidential', 'secret'],
@@ -146,21 +174,7 @@ const documentSchema = new mongoose.Schema(
       index: true,
     },
 
-    // 4. Official Document Notings
-    notings: [
-      {
-        text: { type: String, required: true, trim: true },
-        author: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-        authorName: { type: String, required: true },
-        isApproved: { type: Boolean, default: false },
-        approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-        approvedByName: String,
-        approvedAt: Date,
-        createdAt: { type: Date, default: Date.now },
-      },
-    ],
-
-    // 7. Ownership, Deletion & Visibility Controls
+    // 5. Ownership, Deletion & Visibility Controls
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

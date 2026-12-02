@@ -3,6 +3,7 @@ import { DocumentSticky } from '../models/document.sticky.model.js';
 import { Document } from '../models/document.model.js';
 import { User } from '../models/user.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
+import { moveToDocumentFolder } from '../utils/file.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 
@@ -43,6 +44,16 @@ export const createSticky = async (req, res, next) => {
 
     const finalPageNumber = parseInt(pageNumber, 10) || 1;
 
+    let attachmentUrl = '';
+    let attachmentName = '';
+    let attachmentOriginalName = '';
+    if (req.file) {
+      const moved = moveToDocumentFolder(req.file.path, document._id, 'stickies');
+      attachmentUrl = moved ? moved.fileUrl : `/uploads/${req.file.filename}`;
+      attachmentName = moved ? moved.filename : req.file.filename;
+      attachmentOriginalName = req.file.originalname || '';
+    }
+
     const sticky = await DocumentSticky.create({
       documentId: document._id,
       userId: targetUserId,
@@ -53,6 +64,9 @@ export const createSticky = async (req, res, next) => {
       pageNumber: finalPageNumber,
       status: 'pending',
       isApproved: false,
+      attachmentUrl,
+      attachmentName,
+      attachmentOriginalName,
     });
 
     await recordDocumentLog({
@@ -284,11 +298,107 @@ export const approveSticky = async (req, res, next) => {
 };
 
 /**
- * 4. Delete Sticky Note (DELETE /api/stickies/:id)
+ * 3.5 Edit Sticky Note (PATCH /api/stickies/:id or PATCH /api/documents/:id/stickies/:stickyId)
+ * Blocked if sticky.isLocked is true (locked once the file is forwarded/sent).
+ */
+export const updateSticky = async (req, res, next) => {
+  try {
+    const stickyId = req.params.stickyId || req.params.id;
+    const targetDocId = req.params.id && req.params.stickyId ? req.params.id : null;
+
+    if (!stickyId || !isValidObjectId(stickyId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid sticky note id',
+      });
+    }
+
+    const sticky = await DocumentSticky.findById(stickyId);
+    if (!sticky) {
+      return res.status(404).json({
+        success: false,
+        message: 'Sticky note not found',
+      });
+    }
+
+    if (targetDocId && sticky.documentId.toString() !== targetDocId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Sticky note does not belong to the specified document',
+      });
+    }
+
+    if (sticky.isLocked) {
+      return res.status(403).json({
+        success: false,
+        message: 'Note is locked after the file was sent and cannot be modified',
+      });
+    }
+
+    const requesterId = (req.user.id || req.user._id || '').toString();
+    const isOwner =
+      sticky.userId?.toString() === requesterId || sticky.createdBy?.toString() === requesterId;
+    const isAdmin = ['super_admin', 'ministry_admin', 'department_admin'].includes(req.user.role);
+
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'You do not have permission to edit this sticky note',
+      });
+    }
+
+    const { note, color, pageNumber } = req.body || {};
+    if (note !== undefined) {
+      if (!String(note).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Sticky note text cannot be empty',
+        });
+      }
+      sticky.note = String(note).trim();
+    }
+    if (color !== undefined) sticky.color = color;
+    if (pageNumber !== undefined) {
+      const parsedPage = parseInt(pageNumber, 10);
+      if (Number.isFinite(parsedPage) && parsedPage >= 1) {
+        sticky.pageNumber = parsedPage;
+      }
+    }
+
+    if (req.file) {
+      const moved = moveToDocumentFolder(req.file.path, sticky.documentId, 'stickies');
+      sticky.attachmentUrl = moved ? moved.fileUrl : `/uploads/${req.file.filename}`;
+      sticky.attachmentName = moved ? moved.filename : req.file.filename;
+      sticky.attachmentOriginalName = req.file.originalname || '';
+    }
+
+    await sticky.save();
+
+    await recordDocumentLog({
+      fileId: sticky.documentId,
+      user: req.user,
+      action: 'Sticky Note Updated',
+      details: `Sticky note (${sticky.color}) updated by ${req.user.name || req.user.email}`,
+      req,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Sticky note updated successfully',
+      data: sticky,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * 4. Delete Sticky Note (DELETE /api/stickies/:id or DELETE /api/documents/:id/stickies/:stickyId)
  */
 export const deleteSticky = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const id = req.params.stickyId || req.params.id;
+    const targetDocId = req.params.id && req.params.stickyId ? req.params.id : null;
     if (!id || !isValidObjectId(id)) {
       return res.status(400).json({
         success: false,
@@ -304,9 +414,24 @@ export const deleteSticky = async (req, res, next) => {
       });
     }
 
+    if (targetDocId && sticky.documentId.toString() !== targetDocId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Sticky note does not belong to the specified document',
+      });
+    }
+
+    if (sticky.isLocked) {
+      return res.status(403).json({
+        success: false,
+        message: 'Note is locked after the file was sent and cannot be deleted',
+      });
+    }
+
     // Only creator or admin can delete
-    const isOwner = sticky.userId?.toString() === req.user.id || sticky.createdBy?.toString() === req.user.id;
-    const isAdmin = ['super_admin', 'department_admin'].includes(req.user.role);
+    const requesterId = (req.user.id || req.user._id || '').toString();
+    const isOwner = sticky.userId?.toString() === requesterId || sticky.createdBy?.toString() === requesterId;
+    const isAdmin = ['super_admin', 'ministry_admin', 'department_admin'].includes(req.user.role);
 
     if (!isOwner && !isAdmin) {
       return res.status(403).json({
@@ -338,5 +463,6 @@ export default {
   createSticky,
   getStickiesByDocument,
   approveSticky,
+  updateSticky,
   deleteSticky,
 };

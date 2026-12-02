@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createDocument,
+  createDocumentV2,
   searchAndListDocuments,
   getDocumentById,
   updatePermissions,
@@ -15,8 +16,6 @@ import {
   getPendingReceiptForwards,
   updateForwardedPermissions,
   addSticky,
-  addNoting,
-  approveNoting,
   withdrawFile,
   employeeSelfDelete,
   departmentDelete,
@@ -29,13 +28,22 @@ import {
   archiveDocument,
   listArchivedDocuments,
   upsertDocumentContact,
+  attachReceiptsToFile,
+  attachReceiptNumbersToFile,
+  getDocumentReceipts,
+  detachDocumentReceipt,
 } from '../controllers/document.controller.js';
 import {
   createReplica,
   listReplicas,
   reviewReplica,
 } from '../controllers/document.replica.controller.js';
-import { getStickiesByDocument, approveSticky } from '../controllers/document.sticky.controller.js';
+import {
+  getStickiesByDocument,
+  approveSticky,
+  updateSticky,
+  deleteSticky,
+} from '../controllers/document.sticky.controller.js';
 import {
   createRemark,
   getRemarksByDocument,
@@ -80,6 +88,12 @@ router.post(
   handleMulterError,
   autoCleanupOnError,
   createDocument
+);
+router.post(
+  '/v2',
+  authorizeRoles('super_admin', 'department_admin'),
+  checkPermission('canUploadDocuments'),
+  createDocumentV2
 );
 router.get('/', authorizeRoles('super_admin', 'ministry_admin'), searchAndListDocuments);
 
@@ -161,22 +175,38 @@ router.patch(
   updateForwardedPermissions
 );
 
-// 5. Interactive Collaboration: Remarks, Stickies & Notings
+// 5. Interactive Collaboration: Remarks & Stickies
 router.post('/:id/remarks', checkPermission('canAddRemarks'), checkDocumentAccess('canRemark'), createRemark);
 router.get('/:id/remarks', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getRemarksByDocument);
 router.patch('/:id/remarks/:remarkId', checkPermission('canAddRemarks'), checkDocumentAccess('canRemark'), updateRemark);
 router.delete('/:id/remarks/:remarkId', checkPermission('canAddRemarks'), checkDocumentAccess('canRemark'), deleteRemark);
-router.post('/:id/stickies', checkPermission('canUseStickyNotes'), checkDocumentAccess('canView'), addSticky);
-router.get('/:id/stickies', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getStickiesByDocument);
-router.patch('/:id/stickies/:stickyId/approve', checkDocumentAccess('canView'), approveSticky);
-router.post('/:id/notings', checkPermission('canAddOfficialNoting'), checkDocumentAccess('canView'), addNoting);
-router.patch(
-  '/:id/notings/:notingId/approve',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
-  checkPermission('canApproveNoting'),
+router.post(
+  '/:id/stickies',
+  checkPermission('canUseStickyNotes'),
   checkDocumentAccess('canView'),
-  approveNoting
+  upload.single('attachment'),
+  handleMulterError,
+  autoCleanupOnError,
+  addSticky
 );
+router.get('/:id/stickies', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getStickiesByDocument);
+router.patch(
+  '/:id/stickies/:stickyId',
+  checkPermission('canUseStickyNotes'),
+  checkDocumentAccess('canView'),
+  upload.single('attachment'),
+  handleMulterError,
+  autoCleanupOnError,
+  updateSticky
+);
+router.patch('/:id/stickies/:stickyId/approve', checkDocumentAccess('canView'), approveSticky);
+router.delete('/:id/stickies/:stickyId', checkPermission('canUseStickyNotes'), checkDocumentAccess('canView'), deleteSticky);
+
+// 5.2 Attach Receipts (Table of Correspondences)
+router.post('/:id/receipts/attach', checkDocumentAccess('canView'), attachReceiptsToFile);
+router.post('/:id/receipts/attach-numbers', checkDocumentAccess('canView'), attachReceiptNumbersToFile);
+router.get('/:id/receipts', checkDocumentAccess('canView'), getDocumentReceipts);
+router.delete('/:id/receipts/:attachmentId', checkDocumentAccess('canView'), detachDocumentReceipt);
 
 // 5.5 Digital Signatures (OTP email verification & Admin review)
 router.use('/:id/signatures', documentSignatureRoutes);
