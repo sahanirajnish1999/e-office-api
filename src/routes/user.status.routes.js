@@ -5,7 +5,6 @@ import {
   startBreak,
   resumeWork,
   getUserTimeline,
-  getUserTimelineById,
   getUserSummaryById,
   getTeamStatus,
 } from '../controllers/user.status.controller.js';
@@ -24,11 +23,6 @@ router.get(
   '/team',
   authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
   getTeamStatus
-);
-router.get(
-  '/users/:userId/timeline',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
-  getUserTimelineById
 );
 router.get(
   '/users/:userId/summary',
