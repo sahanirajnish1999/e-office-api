@@ -17,6 +17,14 @@ const documentSchema = new mongoose.Schema(
       default: '',
       index: true,
     },
+    nature: {
+      type: String,
+      enum: ['electronic', 'physical'],
+      default: 'electronic',
+      lowercase: true,
+      trim: true,
+      index: true,
+    },
     fileType: {
       type: String,
       enum: ['non_sfs', 'sfs'],
@@ -73,39 +81,8 @@ const documentSchema = new mongoose.Schema(
       },
     ],
 
-    // 1.5 Correspondence & Classification Metadata
+    // 1.5 Classification & Language Metadata (e-Office File Create)
     language: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    formsOfCommunication: [
-      {
-        type: String,
-        trim: true,
-      },
-    ],
-    deliveryMode: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    mode: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    number: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    senderType: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    vip: {
       type: String,
       trim: true,
       default: '',
@@ -174,11 +151,17 @@ const documentSchema = new mongoose.Schema(
       index: true,
     },
 
-    // 5. Ownership, Deletion & Visibility Controls
+    // 5. Ownership, Custody, Deletion & Visibility Controls
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
+    },
+    currentHolderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
     },
     status: {
       type: String,

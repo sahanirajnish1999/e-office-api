@@ -4,6 +4,7 @@ import {
   listReceipts,
   getReceiptById,
   forwardReceipt,
+  getReceiptMovements,
   createFileFromReceipt,
   closeReceipt,
 } from '../controllers/receipt.controller.js';
@@ -18,6 +19,7 @@ router.post('/', upload.single('file'), handleMulterError, autoCleanupOnError, c
 router.get('/', listReceipts);
 router.get('/:id', getReceiptById);
 router.post('/:id/forward', forwardReceipt);
+router.get('/:id/movements', getReceiptMovements);
 router.post('/:id/create-file', createFileFromReceipt);
 router.patch('/:id/close', closeReceipt);
 

@@ -1,5 +1,7 @@
 import mongoose from 'mongoose';
 import { Receipt } from '../models/receipt.model.js';
+import { ReceiptFile } from '../models/receipt.file.model.js';
+import { ReceiptMovement } from '../models/receipt.movement.model.js';
 import { Document } from '../models/document.model.js';
 import { DocumentContact } from '../models/document.contact.model.js';
 import { DocumentPermission } from '../models/document.permission.model.js';
@@ -14,9 +16,48 @@ import {
   generateNextReceiptNumber,
   generateNextFileNumber,
   generateNextCompNo,
+  isUnmockedOffline,
   parseStringArray,
   parseAndValidateContactDetails,
+  normalizePriority,
+  VALID_PRIORITIES,
 } from '../utils/document.util.js';
+
+const toNotificationPriority = (p) =>
+  ['routine', 'urgent', 'immediate'].includes(p) ? p : 'urgent';
+
+const resolveCcUsers = async (rawCc, excludeUserId = null) => {
+  const ccList = parseStringArray(rawCc).filter(
+    (uid) => !excludeUserId || uid.toString() !== excludeUserId.toString()
+  );
+  if (ccList.length === 0) {
+    return { users: [], userIds: [] };
+  }
+
+  const invalidId = ccList.find((uid) => !isValidObjectId(uid));
+  if (invalidId) {
+    return { errorStatus: 400, errorMessage: `Invalid CC user id: ${invalidId}` };
+  }
+
+  if (isUnmockedOffline(User, 'find')) {
+    return {
+      users: ccList.map((uid) => ({ _id: uid })),
+      userIds: ccList,
+    };
+  }
+
+  const foundUsers = await User.find({ _id: { $in: ccList } });
+  if (foundUsers.length !== ccList.length) {
+    const foundSet = new Set(foundUsers.map((u) => u._id.toString()));
+    const missing = ccList.find((uid) => !foundSet.has(uid.toString()));
+    return { errorStatus: 404, errorMessage: `CC target user not found: ${missing}` };
+  }
+
+  return {
+    users: foundUsers,
+    userIds: foundUsers.map((u) => u._id),
+  };
+};
 
 /**
  * POST /api/receipts
@@ -172,22 +213,38 @@ export const createReceipt = async (req, res, next) => {
       subCategory: String(subCategory || sub_category || '').trim(),
       subject: cleanSubject,
       remarks: String(remarks || '').trim(),
-      fileName,
-      fileUrl,
-      originalName,
-      mimeType,
-      fileSize,
-      pageNumber: parseInt(pageNumber, 10) || 1,
       departmentId: targetDeptId,
       ministryId: dept.ministryId || req.user.ministryId || null,
       createdBy: userId,
       currentHolderId: forwardTargetUser ? forwardTargetUser._id : userId,
-      forwardedToUserId: forwardTargetUser ? forwardTargetUser._id : null,
-      forwardedBy: forwardTargetUser ? userId : null,
-      forwardedAt: forwardTargetUser ? now : null,
-      forwardRemarks: forwardTargetUser ? String(forwardRemarks || '').trim() : '',
       status: forwardTargetUser ? 'sent' : 'inbox',
     });
+
+    let createdFile = null;
+    if (req.file) {
+      createdFile = await ReceiptFile.create({
+        receiptId: receipt._id,
+        uploadUserId: userId,
+        fileName,
+        fileUrl,
+        originalName,
+        mimeType,
+        fileSize,
+        pageNumber: parseInt(pageNumber, 10) || 1,
+      });
+    }
+
+    let createdMovement = null;
+    if (forwardTargetUser && !isUnmockedOffline(ReceiptMovement, 'create')) {
+      createdMovement = await ReceiptMovement.create({
+        receiptId: receipt._id,
+        fromUserId: userId,
+        toUserId: forwardTargetUser._id,
+        remarks: String(forwardRemarks || '').trim(),
+        status: 'sent',
+        sentAt: now,
+      });
+    }
 
     let createdContact = null;
     if (hasContactData) {
@@ -213,6 +270,12 @@ export const createReceipt = async (req, res, next) => {
     }
 
     const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
+    if (createdFile) {
+      responseData.file = createdFile;
+    }
+    if (createdMovement) {
+      responseData.movement = createdMovement;
+    }
     if (createdContact) {
       responseData.contactDetails = createdContact;
     }
@@ -240,13 +303,30 @@ export const listReceipts = async (req, res, next) => {
     const userId = req.user.id || req.user._id;
 
     const filter = {};
+    let ccReceiptIds = [];
+    if (
+      (scope === 'inbox' || scope === 'cc' || req.user.role === 'employee') &&
+      !isUnmockedOffline(ReceiptMovement, 'distinct')
+    ) {
+      ccReceiptIds = await ReceiptMovement.distinct('receiptId', { ccUsers: userId });
+    }
 
     if (scope === 'inbox') {
-      filter.currentHolderId = userId;
+      filter.$and = filter.$and || [];
+      filter.$and.push({
+        $or: [
+          { currentHolderId: userId },
+          ...(ccReceiptIds.length > 0 ? [{ _id: { $in: ccReceiptIds } }] : []),
+        ],
+      });
       filter.status = { $in: ['inbox', 'sent'] };
+    } else if (scope === 'cc') {
+      filter._id = { $in: ccReceiptIds };
     } else if (scope === 'sent') {
-      filter.forwardedBy = userId;
-      filter.status = 'sent';
+      const sentIds = isUnmockedOffline(ReceiptMovement, 'distinct')
+        ? []
+        : await ReceiptMovement.distinct('receiptId', { fromUserId: userId });
+      filter._id = { $in: sentIds };
     } else if (scope === 'unattached') {
       filter.attachedToFileId = null;
       filter.status = { $ne: 'closed' };
@@ -256,7 +336,7 @@ export const listReceipts = async (req, res, next) => {
       filter.$or = [
         { createdBy: userId },
         { currentHolderId: userId },
-        { forwardedToUserId: userId },
+        ...(ccReceiptIds.length > 0 ? [{ _id: { $in: ccReceiptIds } }] : []),
       ];
     } else if (req.user.role === 'department_admin' && req.user.departmentId) {
       filter.$or = [
@@ -305,13 +385,24 @@ export const listReceipts = async (req, res, next) => {
         .populate('currentHolderId', 'name email employeeId')
         .populate('attachedToFileId', 'fileNumber title')
         .populate('contactDetails')
+        .populate('file')
         .sort({ diaryDate: -1, createdAt: -1 })
         .skip(skip)
         .limit(pageSize)
         .lean(),
     ]);
 
-    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
+    const ccIdSet = new Set(ccReceiptIds.map((rid) => rid.toString()));
+    const annotated = receipts.map((r) => {
+      const holderId = r.currentHolderId?._id || r.currentHolderId;
+      const isMainHolder = holderId && holderId.toString() === userId.toString();
+      const isCcCopy = !isMainHolder && r._id && ccIdSet.has(r._id.toString());
+      return isCcCopy
+        ? { ...r, isCcCopy: true, receiptRole: 'cc' }
+        : { ...r, isCcCopy: false, receiptRole: 'main' };
+    });
+
+    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: annotated }));
   } catch (error) {
     next(error);
   }
@@ -333,6 +424,16 @@ export const getReceiptById = async (req, res, next) => {
       .populate('currentHolderId', 'name email employeeId')
       .populate('attachedToFileId', 'fileNumber title subject')
       .populate('contactDetails')
+      .populate('file')
+      .populate({
+        path: 'movements',
+        options: { sort: { sentAt: -1 } },
+        populate: [
+          { path: 'fromUserId', select: 'name email employeeId' },
+          { path: 'toUserId', select: 'name email employeeId' },
+          { path: 'ccUsers', select: 'name email employeeId designation' },
+        ],
+      })
       .lean();
 
     if (!receipt) {
@@ -351,13 +452,48 @@ export const getReceiptById = async (req, res, next) => {
 export const forwardReceipt = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { targetUserId, remarks = '' } = req.body || {};
+    const {
+      targetUserId,
+      cc,
+      ccUsers,
+      ccUserIds,
+      remarks = '',
+      notifyThrough = {},
+      dueDate = null,
+      action = '',
+      priority = '',
+    } = req.body || {};
 
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: 'Invalid receipt id' });
     }
     if (!targetUserId || !isValidObjectId(targetUserId)) {
       return res.status(400).json({ success: false, message: 'A valid targetUserId is required' });
+    }
+
+    const cleanRemarks = String(remarks || '').trim();
+    if (cleanRemarks.length > 1000) {
+      return res.status(400).json({ success: false, message: 'Remarks cannot exceed 1000 characters' });
+    }
+
+    let chosenPriority = '';
+    if (priority) {
+      chosenPriority = normalizePriority(priority);
+      if (!chosenPriority) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid priority '${priority}'. Allowed values: ${VALID_PRIORITIES.join(', ')}`,
+        });
+      }
+    }
+
+    const rawCc = cc !== undefined ? cc : ccUsers !== undefined ? ccUsers : ccUserIds;
+    const ccResult = await resolveCcUsers(rawCc, targetUserId);
+    if (ccResult.errorStatus) {
+      return res.status(ccResult.errorStatus).json({
+        success: false,
+        message: ccResult.errorMessage,
+      });
     }
 
     const [receipt, targetUser] = await Promise.all([
@@ -376,21 +512,42 @@ export const forwardReceipt = async (req, res, next) => {
     }
 
     const userId = req.user.id || req.user._id;
-    receipt.forwardedToUserId = targetUser._id;
-    receipt.forwardedBy = userId;
-    receipt.forwardedAt = new Date();
-    receipt.forwardRemarks = String(remarks || '').trim();
+    const now = new Date();
+    const cleanAction = String(action || '').trim();
+    const parsedNotifyThrough = {
+      email: Boolean(notifyThrough?.email),
+      sms: Boolean(notifyThrough?.sms),
+    };
+
+    let movement = null;
+    if (!isUnmockedOffline(ReceiptMovement, 'create')) {
+      movement = await ReceiptMovement.create({
+        receiptId: receipt._id,
+        fromUserId: userId,
+        toUserId: targetUser._id,
+        ccUsers: ccResult.userIds,
+        notifyThrough: parsedNotifyThrough,
+        dueDate: dueDate ? new Date(dueDate) : null,
+        action: cleanAction,
+        priority: chosenPriority,
+        remarks: cleanRemarks,
+        status: 'sent',
+        sentAt: now,
+      });
+    }
+
     receipt.currentHolderId = targetUser._id;
     if (receipt.status !== 'attached') {
       receipt.status = 'sent';
     }
     await receipt.save();
 
+    const notifPriority = toNotificationPriority(chosenPriority);
     await Notification.create({
       title: `Receipt Forwarded: ${receipt.receiptNumber}`,
-      message: `Receipt "${receipt.subject}" forwarded to you by ${req.user.name || req.user.email}.${receipt.forwardRemarks ? ` Remarks: ${receipt.forwardRemarks}` : ''}`,
+      message: `Receipt "${receipt.subject}" forwarded to you by ${req.user.name || req.user.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
       fileReferenceNumber: receipt.receiptNumber,
-      priority: 'urgent',
+      priority: notifPriority,
       broadcast: 'specific_user',
       targetUser: targetUser._id,
       targetEmployeeId: targetUser.employeeId || '',
@@ -399,11 +556,66 @@ export const forwardReceipt = async (req, res, next) => {
       status: 'active',
     }).catch((err) => console.warn('Warning creating forward receipt notification:', err.message));
 
+    for (const ccUser of ccResult.users) {
+      await Notification.create({
+        title: `CC Receipt Forwarded: ${receipt.receiptNumber}`,
+        message: `You were CC'd on receipt "${receipt.subject}" forwarded to ${targetUser.name} by ${req.user.name || req.user.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
+        fileReferenceNumber: receipt.receiptNumber,
+        priority: notifPriority,
+        broadcast: 'specific_user',
+        targetUser: ccUser._id,
+        targetEmployeeId: ccUser.employeeId || '',
+        createdBy: userId,
+        classification: 'Workflow Directive',
+        status: 'active',
+      }).catch((err) => console.warn('Warning creating CC receipt notification:', err.message));
+    }
+
+    const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
+    if (movement) {
+      responseData.movement = movement;
+    }
+
     res.status(200).json({
       success: true,
-      message: `Receipt forwarded to ${targetUser.name}`,
-      data: receipt,
+      message:
+        ccResult.users.length > 0
+          ? `Receipt forwarded to ${targetUser.name} (CC: ${ccResult.users.length} user(s))`
+          : `Receipt forwarded to ${targetUser.name}`,
+      data: responseData,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/receipts/:id/movements
+ * List full movement history for a receipt.
+ */
+export const getReceiptMovements = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid receipt id' });
+    }
+
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+    const filter = { receiptId: id };
+
+    const [total, movements] = await Promise.all([
+      ReceiptMovement.countDocuments(filter),
+      ReceiptMovement.find(filter)
+        .populate('fromUserId', 'name email employeeId designation')
+        .populate('toUserId', 'name email employeeId designation')
+        .populate('ccUsers', 'name email employeeId designation')
+        .sort({ sentAt: -1 })
+        .skip(skip)
+        .limit(pageSize)
+        .lean(),
+    ]);
+
+    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: movements }));
   } catch (error) {
     next(error);
   }
@@ -453,9 +665,14 @@ export const createFileFromReceipt = async (req, res, next) => {
 
     const userId = req.user.id || req.user._id;
     const now = new Date();
+    const receiptFile = !isUnmockedOffline(ReceiptFile, 'findOne')
+      ? await ReceiptFile.findOne({ receiptId: receipt._id }).select('pageNumber').lean()
+      : null;
+
     const doc = await Document.create({
       fileNumber,
       compNo,
+      nature: receipt.nature || 'electronic',
       fileType,
       title: String(title || receipt.subject).trim(),
       subject: receipt.subject,
@@ -466,17 +683,12 @@ export const createFileFromReceipt = async (req, res, next) => {
       previousReferences: parseStringArray(previousReferences),
       laterReferences: parseStringArray(laterReferences),
       language: receipt.language,
-      formsOfCommunication: receipt.formsOfCommunication,
-      deliveryMode: receipt.deliveryMode,
-      mode: receipt.nature,
-      number: receipt.number,
-      senderType: receipt.senderType,
-      vip: receipt.vip,
       mainCategory: receipt.mainCategory,
       subCategory: receipt.subCategory,
-      pageNumber: receipt.pageNumber || 1,
+      pageNumber: receiptFile?.pageNumber || 1,
       departmentId: dept._id,
       createdBy: userId,
+      currentHolderId: userId,
     });
 
     await DocumentPermission.create({
@@ -568,6 +780,7 @@ export default {
   listReceipts,
   getReceiptById,
   forwardReceipt,
+  getReceiptMovements,
   createFileFromReceipt,
   closeReceipt,
 };

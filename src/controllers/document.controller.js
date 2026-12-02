@@ -18,6 +18,7 @@ import { Receipt } from '../models/receipt.model.js';
 import { DocumentReceipt } from '../models/document.receipt.model.js';
 import { DocumentWorkflowStatus } from '../models/document.workflow.status.model.js';
 import { Notification } from '../models/notification.model.js';
+import { DOCUMENT_OPTIONS } from '../config/document.options.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
@@ -187,6 +188,7 @@ export const createDocument = async (req, res, next) => {
     const {
       fileNumber,
       compNo,
+      nature,
       fileType,
       title,
       fileTitle,
@@ -214,16 +216,6 @@ export const createDocument = async (req, res, next) => {
       pageNumber,
       filePageNumber,
       language,
-      formsOfCommunication,
-      forms_of_communication,
-      deliveryMode,
-      delivery_mode,
-      mode,
-      nature,
-      number,
-      senderType,
-      sender_type,
-      vip,
       mainCategory,
       main_category,
       subCategory,
@@ -251,6 +243,14 @@ export const createDocument = async (req, res, next) => {
       });
     }
 
+    const chosenNature = String(nature || 'electronic').toLowerCase().trim();
+    if (!['electronic', 'physical'].includes(chosenNature)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid nature. Allowed options: 'electronic', 'physical'",
+      });
+    }
+
     const chosenFileType = (fileType || 'non_sfs').toLowerCase().trim();
     if (!['non_sfs', 'sfs'].includes(chosenFileType)) {
       return res.status(400).json({
@@ -269,15 +269,6 @@ export const createDocument = async (req, res, next) => {
       });
     }
 
-    const { hasContactData, contactPayload, errorMessage: contactError } =
-      parseAndValidateContactDetails(req.body);
-    if (contactError) {
-      return res.status(400).json({
-        success: false,
-        message: contactError,
-      });
-    }
-
     const ctx = await resolveFileCreationContext({
       req,
       departmentId,
@@ -292,18 +283,11 @@ export const createDocument = async (req, res, next) => {
     }
     const { targetDeptId, finalFileNumber, finalCompNo } = ctx;
 
-    // Parse highlights, references and formsOfCommunication
+    // Parse highlights, references, and classification
     const parsedHighlights = parseStringArray(highlights);
     const parsedPreviousReferences = parseStringArray(previousReferences);
     const parsedLaterReferences = parseStringArray(laterReferences);
-    const parsedFormsOfCommunication = parseStringArray(
-      formsOfCommunication !== undefined ? formsOfCommunication : forms_of_communication
-    );
     const cleanLanguage = String(language || '').trim();
-    const cleanDeliveryMode = String(deliveryMode || delivery_mode || '').trim();
-    const cleanMode = String(mode || nature || '').trim();
-    const cleanSenderType = String(senderType || sender_type || '').trim();
-    const cleanVip = String(vip ?? '').trim();
     const cleanMainCategory = String(mainCategory || main_category || '').trim();
     const cleanSubCategory = String(subCategory || sub_category || '').trim();
 
@@ -379,10 +363,12 @@ export const createDocument = async (req, res, next) => {
     }
 
     // Create Main Document (Stays ultra-lightweight: ~1-2 KB, all file details kept in DocumentFile)
+    const creatorId = req.user.id || req.user._id;
     const document = await Document.create({
       _id: docId,
       fileNumber: finalFileNumber,
       compNo: finalCompNo,
+      nature: chosenNature,
       fileType: chosenFileType,
       title: finalTitle,
       subject: finalSubject,
@@ -394,12 +380,6 @@ export const createDocument = async (req, res, next) => {
       previousReferences: parsedPreviousReferences,
       laterReferences: parsedLaterReferences,
       language: cleanLanguage,
-      formsOfCommunication: parsedFormsOfCommunication,
-      deliveryMode: cleanDeliveryMode,
-      mode: cleanMode,
-      number: String(number || '').trim(),
-      senderType: cleanSenderType,
-      vip: cleanVip,
       mainCategory: cleanMainCategory,
       subCategory: cleanSubCategory,
       pageNumber: totalDocPages,
@@ -411,7 +391,8 @@ export const createDocument = async (req, res, next) => {
       topOtherDetails: (topOtherDetails || '').trim(),
       footerDetails: (footerDetails || '').trim(),
       departmentId: targetDeptId,
-      createdBy: req.user.id,
+      createdBy: creatorId,
+      currentHolderId: creatorId,
     });
 
     await finalizeCreatedFile({
@@ -424,14 +405,6 @@ export const createDocument = async (req, res, next) => {
 
     const responseData = document.toObject ? document.toObject() : { ...document._doc };
     responseData.files = createdDocumentFiles;
-
-    if (hasContactData) {
-      const createdContact = await DocumentContact.create({
-        documentId: document._id,
-        ...contactPayload,
-      });
-      responseData.contactDetails = createdContact;
-    }
 
     res.status(201).json({
       success: true,
@@ -451,6 +424,7 @@ export const createDocumentV2 = async (req, res, next) => {
   try {
     const {
       fileNumber,
+      nature = 'electronic',
       title,
       subject,
       mainCategory,
@@ -461,6 +435,14 @@ export const createDocumentV2 = async (req, res, next) => {
       language,
       departmentId,
     } = req.body || {};
+
+    const chosenNature = String(nature || 'electronic').toLowerCase().trim();
+    if (!['electronic', 'physical'].includes(chosenNature)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid nature. Allowed options: 'electronic', 'physical'",
+      });
+    }
 
     const cleanSubject = String(subject || title || '').trim();
     const cleanTitle = String(title || cleanSubject).trim();
@@ -484,10 +466,12 @@ export const createDocumentV2 = async (req, res, next) => {
       });
     }
     const { targetDeptId, finalFileNumber, finalCompNo } = ctx;
+    const creatorId = req.user.id || req.user._id;
 
     const document = await Document.create({
       fileNumber: finalFileNumber,
       compNo: finalCompNo,
+      nature: chosenNature,
       fileType: 'non_sfs',
       title: cleanTitle,
       subject: cleanSubject,
@@ -501,7 +485,8 @@ export const createDocumentV2 = async (req, res, next) => {
       mainCategory: String(mainCategory || '').trim(),
       subCategory: String(subCategory || '').trim(),
       departmentId: targetDeptId,
-      createdBy: req.user.id || req.user._id,
+      createdBy: creatorId,
+      currentHolderId: creatorId,
     });
 
     await finalizeCreatedFile({
@@ -527,19 +512,16 @@ export const createDocumentV2 = async (req, res, next) => {
  */
 export const searchAndListDocuments = async (req, res, next) => {
   try {
-    if (req.user?.role !== 'super_admin' && req.user?.role !== 'ministry_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: Only Super Admin or Ministry Admin has permission to search and list documents',
-      });
-    }
-
     const {
+      scope,
       departmentId,
       search,
       subject,
       priority,
       accessControl,
+      nature,
+      fileType,
+      mainCategory,
       fileNumber,
       accessorId,
       dateFrom,
@@ -548,7 +530,23 @@ export const searchAndListDocuments = async (req, res, next) => {
       includeWithdrawn,
     } = req.query;
 
+    const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
+    if (cleanScope && !['inbox', 'sent', 'created', 'all'].includes(cleanScope)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created', 'all'",
+      });
+    }
+
+    if (!cleanScope && req.user?.role !== 'super_admin' && req.user?.role !== 'ministry_admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only Super Admin or Ministry Admin has permission to search and list documents',
+      });
+    }
+
     const query = {};
+    const andClauses = [];
 
     // 1. Base status filter
     if (includeWithdrawn !== 'true') {
@@ -556,7 +554,8 @@ export const searchAndListDocuments = async (req, res, next) => {
     }
 
     // 2. Role-based scoping
-    const userId = req.user.id;
+    const userId = req.user.id || req.user._id;
+    const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
     const userDeptId = req.user.departmentId;
 
     if (req.user.role === 'super_admin') {
@@ -577,23 +576,28 @@ export const searchAndListDocuments = async (req, res, next) => {
       }
     } else if (req.user.role === 'department_admin') {
       const targetDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
-      const forwardedDocIds = await DocumentForward.distinct('documentId', {
-        targetDepartmentId: targetDeptObjId,
-        isDeletedForDept: false,
-      });
+      const forwardedDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', {
+            targetDepartmentId: targetDeptObjId,
+            isDeletedForDept: false,
+          });
 
-      query.$or = [
-        { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
-        { _id: { $in: forwardedDocIds } },
-      ];
+      andClauses.push({
+        $or: [
+          { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
+          { _id: { $in: forwardedDocIds } },
+        ],
+      });
     } else {
       // Employee scoping
-      const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
       const targetDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
 
-      const userPermittedDocIds = await DocumentPermission.distinct('documentId', {
-        userId: userObjId,
-      });
+      const userPermittedDocIds = isUnmockedOffline(DocumentPermission, 'distinct')
+        ? []
+        : await DocumentPermission.distinct('documentId', {
+            userId: userObjId,
+          });
 
       // Check forwarded files accessible to employee
       const fwdFilter = {
@@ -605,38 +609,74 @@ export const searchAndListDocuments = async (req, res, next) => {
       } else {
         fwdFilter.accessControl = { $in: ['general', 'restricted', 'all_employees'] };
       }
-      const forwardedDocIds = await DocumentForward.distinct('documentId', fwdFilter);
+      const forwardedDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', fwdFilter);
 
       const originDeptAccessList = ['general', 'all_employees', 'department_only'];
       if (req.user.isAuthorizedOfficer) {
         originDeptAccessList.push('restricted');
       }
 
-      query.$or = [
-        {
-          departmentId: targetDeptObjId,
-          isDeletedForOriginDept: false,
-          accessControl: { $in: originDeptAccessList },
-        },
-        { _id: { $in: forwardedDocIds } },
-        { _id: { $in: userPermittedDocIds } },
-      ];
+      andClauses.push({
+        $or: [
+          {
+            departmentId: targetDeptObjId,
+            isDeletedForOriginDept: false,
+            accessControl: { $in: originDeptAccessList },
+          },
+          { _id: { $in: forwardedDocIds } },
+          { _id: { $in: userPermittedDocIds } },
+          { createdBy: userObjId },
+          { currentHolderId: userObjId },
+        ],
+      });
+    }
+
+    // 2.5 e-Office scope filter: inbox | sent | created | all
+    if (cleanScope === 'inbox') {
+      const targetDeptObjId =
+        userDeptId && isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
+      const pendingInboxDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', {
+            $or: [
+              { targetUserId: userObjId },
+              ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
+            ],
+            status: { $in: ['sent', 'resend'] },
+            isDeletedForDept: false,
+          });
+
+      andClauses.push({
+        $or: [
+          { currentHolderId: userObjId },
+          ...(pendingInboxDocIds.length > 0 ? [{ _id: { $in: pendingInboxDocIds } }] : []),
+        ],
+      });
+    } else if (cleanScope === 'sent') {
+      const sentDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', {
+            forwardedBy: userObjId,
+            status: { $in: ['sent', 'resend', 'receive'] },
+            isDeletedForDept: false,
+          });
+      andClauses.push({ _id: { $in: sentDocIds } });
+    } else if (cleanScope === 'created') {
+      andClauses.push({ createdBy: userObjId });
     }
 
     // 3. Search text / title / subject / fileNumber
     if (search || subject) {
       const searchTerm = search || subject;
-      const searchConditions = [
-        { title: { $regex: searchTerm, $options: 'i' } },
-        { subject: { $regex: searchTerm, $options: 'i' } },
-        { fileNumber: { $regex: searchTerm, $options: 'i' } },
-      ];
-      if (query.$or) {
-        query.$and = [{ $or: query.$or }, { $or: searchConditions }];
-        delete query.$or;
-      } else {
-        query.$or = searchConditions;
-      }
+      andClauses.push({
+        $or: [
+          { title: { $regex: searchTerm, $options: 'i' } },
+          { subject: { $regex: searchTerm, $options: 'i' } },
+          { fileNumber: { $regex: searchTerm, $options: 'i' } },
+        ],
+      });
     }
 
     if (fileNumber) {
@@ -651,13 +691,29 @@ export const searchAndListDocuments = async (req, res, next) => {
       query.accessControl = accessControl.toLowerCase();
     }
 
+    if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
+      query.nature = String(nature).trim().toLowerCase();
+    }
+
+    if (fileType && ['non_sfs', 'sfs'].includes(String(fileType).trim().toLowerCase())) {
+      query.fileType = String(fileType).trim().toLowerCase();
+    }
+
+    if (mainCategory) {
+      query.mainCategory = String(mainCategory).trim();
+    }
+
     // 4. Accessor filter (Find files permitted to a specific user)
     if (accessorId) {
       const accessorObjId = isValidObjectId(accessorId) ? new mongoose.Types.ObjectId(accessorId) : accessorId;
       const accessorPermittedDocIds = await DocumentPermission.distinct('documentId', {
         userId: accessorObjId,
       });
-      query._id = { $in: accessorPermittedDocIds };
+      andClauses.push({ _id: { $in: accessorPermittedDocIds } });
+    }
+
+    if (andClauses.length > 0) {
+      query.$and = andClauses;
     }
 
     // 6. Date range filter (Registration Date)
@@ -708,6 +764,16 @@ export const searchAndListDocuments = async (req, res, next) => {
               },
             },
             { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'currentHolderId',
+                foreignField: '_id',
+                as: 'currentHolderId',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+              },
+            },
+            { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
                 id: '$_id',
@@ -870,6 +936,16 @@ export const getDocumentById = async (req, res, next) => {
               },
             },
             { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'currentHolderId',
+                foreignField: '_id',
+                as: 'currentHolderId',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+              },
+            },
+            { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
             {
               $lookup: {
                 from: 'users',
@@ -1559,9 +1635,13 @@ export const forwardDocument = async (req, res, next) => {
       ? `officer '${targetUser.name}' (${targetDept.name})`
       : `'${targetDept.name}' department`;
 
-    // Lock green stickies and log/notify when sent (draft forwards stay editable & silent)
+    // Lock green stickies, transfer custody if targetUserId is set, and log/notify when sent
     if (initialStatus === 'sent') {
       await lockSentDocumentStickies(document._id);
+
+      if (targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+        await Document.findByIdAndUpdate(document._id, { currentHolderId: targetUserId }).catch(() => {});
+      }
 
       await recordDocumentLog({
         fileId: document._id,
@@ -1669,6 +1749,9 @@ export const sendDraftForward = async (req, res, next) => {
     forwardRecord.sentAt = new Date();
     await forwardRecord.save();
     await lockSentDocumentStickies(document._id);
+    if (forwardRecord.targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: forwardRecord.targetUserId }).catch(() => {});
+    }
 
     await recordDocumentLog({
       fileId: document._id,
@@ -1931,6 +2014,9 @@ export const recallForward = async (req, res, next) => {
     forwardRecord.recalledBy = req.user.id;
     forwardRecord.recallReason = recallNote;
     await forwardRecord.save();
+    if (forwardRecord.forwardedBy && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: forwardRecord.forwardedBy }).catch(() => {});
+    }
 
     await recordDocumentLog({
       fileId: document._id,
@@ -2050,6 +2136,9 @@ export const receiveForward = async (req, res, next) => {
     }
 
     await forwardRecord.save();
+    if (!isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: req.user.id }).catch(() => {});
+    }
 
     // 1. Grant DocumentPermission to recipient officer
     const permUserId = forwardRecord.targetUserId || req.user.id;
@@ -3930,6 +4019,48 @@ export const detachDocumentReceipt = async (req, res, next) => {
       success: true,
       message: `Receipt number '${attachment.receiptNumber}' detached successfully`,
       data: attachment,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/documents/:id/send-preview
+ * Returns Current Green Note preview + Action & Priority dropdown options (e-Office Send Preview).
+ */
+export const getDocumentSendPreview = async (req, res, next) => {
+  try {
+    const document = req.document;
+    let currentGreenNote = null;
+    if (!isUnmockedOffline(DocumentSticky, 'findOne')) {
+      currentGreenNote = await DocumentSticky.findOne({
+        documentId: document._id,
+        color: 'green',
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+    }
+
+    res.status(200).json({
+      success: true,
+      data: {
+        document: {
+          _id: document._id,
+          fileNumber: document.fileNumber,
+          compNo: document.compNo,
+          title: document.title,
+          subject: document.subject,
+          nature: document.nature || 'electronic',
+          fileType: document.fileType || 'non_sfs',
+          departmentId: document.departmentId,
+        },
+        currentNote: currentGreenNote || null,
+        dropdownOptions: {
+          actions: DOCUMENT_OPTIONS.forward_action,
+          priorities: DOCUMENT_OPTIONS.priority,
+        },
+      },
     });
   } catch (error) {
     next(error);

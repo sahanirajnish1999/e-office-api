@@ -6,7 +6,6 @@ import departmentRoutes from './department.routes.js';
 import employeeRoutes from './employee.routes.js';
 import emailRequestRoutes from './email.request.routes.js';
 import documentRoutes from './document.routes.js';
-import mailRoutes from './mail.routes.js';
 import documentStickyRoutes from './document.sticky.routes.js';
 import virtualStickyRoutes from './virtual.sticky.routes.js';
 import notificationRoutes from './notification.routes.js';
@@ -14,6 +13,7 @@ import documentWorkflowStatusRoutes from './document.workflow.status.routes.js';
 import userStatusRoutes from './user.status.routes.js';
 import documentOptionRoutes from './document.option.routes.js';
 import receiptRoutes from './receipt.routes.js';
+import efileRoutes from './efile.routes.js';
 
 const router = Router();
 
@@ -28,9 +28,9 @@ router.use('/document-statuses', documentWorkflowStatusRoutes);
 router.use('/stickies', documentStickyRoutes);
 router.use('/virtual-stickies', virtualStickyRoutes);
 router.use('/notifications', notificationRoutes);
-router.use('/mail', mailRoutes);
 router.use('/user-status', userStatusRoutes);
 router.use('/document-options', documentOptionRoutes);
 router.use('/receipts', receiptRoutes);
+router.use('/efiles', efileRoutes);
 
 export default router;

@@ -99,37 +99,6 @@ const receiptSchema = new mongoose.Schema(
       default: '',
     },
 
-    // Uploaded Receipt PDF/Document File
-    fileName: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    fileUrl: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    originalName: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    mimeType: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    fileSize: {
-      type: Number,
-      default: 0,
-    },
-    pageNumber: {
-      type: Number,
-      default: 1,
-      min: 1,
-    },
-
     // Ownership & Hierarchy
     departmentId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -154,27 +123,6 @@ const receiptSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
       index: true,
-    },
-
-    // Receipt Forwarding Details
-    forwardedToUserId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      default: null,
-    },
-    forwardedBy: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      default: null,
-    },
-    forwardedAt: {
-      type: Date,
-      default: null,
-    },
-    forwardRemarks: {
-      type: String,
-      trim: true,
-      default: '',
     },
 
     // Attachment to File (Table of Correspondences)
@@ -229,6 +177,19 @@ receiptSchema.virtual('contactDetails', {
   localField: '_id',
   foreignField: 'receiptId',
   justOne: true,
+});
+
+receiptSchema.virtual('file', {
+  ref: 'ReceiptFile',
+  localField: '_id',
+  foreignField: 'receiptId',
+  justOne: true,
+});
+
+receiptSchema.virtual('movements', {
+  ref: 'ReceiptMovement',
+  localField: '_id',
+  foreignField: 'receiptId',
 });
 
 receiptSchema.index({ receiptNumber: 'text', compNo: 'text', subject: 'text', number: 'text' });

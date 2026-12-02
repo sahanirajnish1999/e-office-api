@@ -131,17 +131,17 @@ export const isUnmockedOffline = (Model, methodName) => {
  * Generate sequential file number using pure MongoDB aggregation (Zero JS Loops)
  * Format: "PREFIX/CODE/YEAR/F-001" (e.g., "MOR/CIVIL/2026/F-114")
  */
-export const generateNextFileNumber = async (departmentId, departmentCode) => {
+export const generateNextFileNumber = async (departmentId, departmentCode, Model = Document) => {
   const prefix = (appConfig.employeeIdPrefix || process.env.EMPLOYEE_ID_PREFIX || 'MOR').trim().toUpperCase();
   const code = (departmentCode || 'GEN').trim().toUpperCase();
   const year = new Date().getFullYear().toString();
   const regex = `^${prefix}/${code}/${year}/F-\\d+$`;
 
-  if (isUnmockedOffline(Document, 'aggregate')) {
+  if (isUnmockedOffline(Model, 'aggregate')) {
     return `${prefix}/${code}/${year}/F-001`;
   }
 
-  const [result] = await Document.aggregate([
+  const [result] = await Model.aggregate([
     {
       $match: {
         departmentId: new mongoose.Types.ObjectId(departmentId),

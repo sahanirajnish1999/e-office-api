@@ -68,7 +68,6 @@ Following the **dot-separated lowercase naming convention**:
     │   ├── document.workflow.status.controller.js # Formal document workflow status tracking
     │   ├── email.request.controller.js        # Email change requests & Super Admin approval
     │   ├── employee.controller.js             # Scoped employee onboarding & directory listing
-    │   ├── mail.controller.js                 # Direct email dispatcher
     │   ├── ministry.controller.js             # Ministry hierarchy CRUD
     │   ├── notification.controller.js         # Notifications, broadcasts, counts & read receipts
     │   ├── receipt.controller.js              # Receipt diarization, inbox/sent search, forward & file conversion
@@ -115,7 +114,6 @@ Following the **dot-separated lowercase naming convention**:
     │   ├── document.workflow.status.routes.js # `/api/document-statuses`
     │   ├── email.request.routes.js            # `/api/email-requests`
     │   ├── employee.routes.js                 # `/api/employees`
-    │   ├── mail.routes.js                     # `/api/mail`
     │   ├── ministry.routes.js                 # `/api/ministries`
     │   ├── notification.routes.js             # `/api/notifications`
     │   ├── receipt.routes.js                  # `/api/receipts`
@@ -184,7 +182,6 @@ ORG_LOGO_URL=
 | `/api/users` | `POST /ministry-admins`, `POST /department-admins`, `POST /:userId/permissions`, `POST /department/:userId/permissions`, `GET /profile`, `GET /dashboard-summary`, `POST /last-active`, `GET /counts`, `GET /` | Role & Permission scoped | Admin creation, permission toggles, profile, counts |
 | `/api/employees` | `POST /`, `GET /` | Super / Ministry / Dept Admin | Employee onboarding (sequential IDs) & scoped directory |
 | `/api/email-requests` | `POST /`, `GET /my`, `GET /`, `PATCH /:id/review` | Authenticated / Super Admin (`review`) | Email change workflow with approval |
-| `/api/mail` | `POST /send` | Open route | Direct email dispatcher |
 
 ### Documents & Governance (`/api/documents`)
 | Method | Endpoint | Access | Purpose |

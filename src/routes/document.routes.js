@@ -32,6 +32,7 @@ import {
   attachReceiptNumbersToFile,
   getDocumentReceipts,
   detachDocumentReceipt,
+  getDocumentSendPreview,
 } from '../controllers/document.controller.js';
 import {
   createReplica,
@@ -95,7 +96,7 @@ router.post(
   checkPermission('canUploadDocuments'),
   createDocumentV2
 );
-router.get('/', authorizeRoles('super_admin', 'ministry_admin'), searchAndListDocuments);
+router.get('/', checkPermission('canViewMyFiles'), searchAndListDocuments);
 
 // 2. Document Details & Logs
 router.get('/logs', authorizeRoles('super_admin', 'ministry_admin'), getAllDocumentLogs);
@@ -140,6 +141,12 @@ router.delete(
 );
 
 // 4. Department / User Forwarding & Custody Lifecycle
+router.get(
+  '/:id/send-preview',
+  checkPermission('canViewMyFiles'),
+  checkDocumentAccess('canView'),
+  getDocumentSendPreview
+);
 router.post(
   '/:id/forward',
   authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
