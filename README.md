@@ -9,7 +9,7 @@ A modular Express.js & MongoDB (Mongoose) backend implementing a **Ministry → 
 1. **Multi-Tier Hierarchy & Granular RBAC**:
    - **Super Admin (`super_admin`)**: Global platform management, Ministry & Admin provisioning, full document access, permanent deletion, and system-wide reporting.
    - **Ministry Admin (`ministry_admin`)**: Scoped to assigned Ministries, their Departments, Employees, Documents, and user break timelines.
-   - **Department Admin (`department_admin`)**: Scoped to their assigned Department; creates Employees, manages permissions, reviews replicas/files/notings, and handles department forwards.
+   - **Department Admin (`department_admin`)**: Scoped to their assigned Department; creates Employees, manages permissions, reviews replicas/files/stickies, and handles department forwards.
    - **Employee (`employee`)**: Granular boolean flags in `User.permissions` enforced via `checkPermission(...)` and per-document access via `DocumentPermission` (`general`, `department_only`, `all_employees`, `restricted`).
 
 2. **Document Management, Metadata & Multi-File Storage**:
@@ -18,11 +18,11 @@ A modular Express.js & MongoDB (Mongoose) backend implementing a **Ministry → 
    - **Static Dropdown Options (`/api/document-options`)**: Zero-DB-query public endpoint returning `{ name, value }` enums from `src/config/document.options.js`.
 
 3. **Forwarding Custody Lifecycle & Workflow Statuses**:
-   - Forward documents to target Departments or specific Officers with lifecycle stages: `draft` → `send` → `resend` → `recall` / `receive` (tracking `isPhysicalFileReceived` and `physicalFileReceivedTime`; recipient permissions stay locked until received).
-   - Track formal status transitions (`draft`, `back`, `approve`, `sent`, `receive`) through `/api/document-statuses`.
+   - Forward documents to target Departments or specific Officers with lifecycle stages: `draft` → `sent` → `resend` → `recall` / `receive` (tracking `isPhysicalFileReceived`, `physicalFileReceivedTime`, and `receiveRemarks` directly in `DocumentForward`; recipient permissions stay locked until received).
+   - Query live status listings & chronological timelines (`draft`, `sent`, `resend`, `receive`, `recalled`) aggregated directly from `DocumentForward` via `/api/document-statuses`.
 
 4. **Collaboration, Digital Signatures & Audit Logs**:
-   - **Remarks, Stickies & Notings**: Contextual remarks (`DocumentRemark`), document sticky notes (`DocumentSticky` with approval), personal workspace notes (`VirtualStickyNote`), and formal approved notings.
+   - **Remarks & Stickies**: Contextual remarks (`DocumentRemark`), document sticky notes (`DocumentSticky` with approval), and personal workspace notes (`VirtualStickyNote`).
    - **OTP Digital Signatures (`DocumentSignature`)**: Request signature with IP/device metadata, email a 6-digit verification OTP, verify OTP, and submit for admin approval.
    - **Replicas & Audit Trail**: Employees fork proposals (`DocumentReplica`) for admin review; every action is immutably recorded in `DocumentLog`.
 
@@ -35,105 +35,110 @@ A modular Express.js & MongoDB (Mongoose) backend implementing a **Ministry → 
 
 ## Project Structure
 
+Following the **dot-separated lowercase naming convention**:
+
 ```text
 .
-├── .env
-├── .env.example
+├── .env                                       # Local environment variables (gitignored)
+├── .env.example                               # Sample environment configuration
 ├── .gitignore
 ├── package.json
-├── postman_collection.json                 # Updated Postman v2.1 collection
+├── package-lock.json
+├── postman_collection.json                    # Ready-to-import Postman v2.1 collection
 ├── README.md
 ├── test/
-│   └── index.test.js                       # Node native test suite (`node --test`)
-├── uploads/                                # Document-scoped uploaded files
+│   └── index.test.js                          # Node native test suite (`node --test`)
+├── uploads/
+│   └── uploaded-files/                        # Document-scoped uploads (<documentId>/files|logo|replica/)
 └── src/
-    ├── app.js                              # Express setup, comment-safe JSON parser & error middleware
-    ├── server.js                           # Server bootstrap & MongoDB connection
     ├── config/
-    │   ├── app.config.js                   # Environment configuration
-    │   ├── db.config.js                    # Mongoose connection setup
-    │   └── document.options.js             # Static dropdown enums (`{ name, value }`)
-    ├── templates/emails/
-    │   ├── account-created.html
-    │   ├── email-change.html
-    │   ├── password-reset.html
-    │   └── signature-otp.html
+    │   ├── app.config.js                      # App, JWT, SMTP, upload & ID-prefix configuration
+    │   ├── db.config.js                       # Mongoose connection bootstrap
+    │   └── document.options.js                # Static dropdown enums (`{ name, value }`)
     ├── controllers/
-    │   ├── auth.controller.js
-    │   ├── department.controller.js
-    │   ├── document.controller.js
-    │   ├── document.file.controller.js
-    │   ├── document.option.controller.js
-    │   ├── document.remark.controller.js
-    │   ├── document.replica.controller.js
-    │   ├── document.signature.controller.js
-    │   ├── document.sticky.controller.js
-    │   ├── document.workflow.status.controller.js
-    │   ├── email.request.controller.js
-    │   ├── employee.controller.js
-    │   ├── mail.controller.js
-    │   ├── ministry.controller.js
-    │   ├── notification.controller.js
-    │   ├── user.controller.js
-    │   ├── user.status.controller.js
-    │   └── virtual.sticky.controller.js
+    │   ├── auth.controller.js                 # Register, login, forgot/reset password
+    │   ├── department.controller.js           # Department CRUD & ministry assignment
+    │   ├── document.controller.js             # Document upload, search, archival, permissions, forwarding & deletions
+    │   ├── document.file.controller.js        # Attached DocumentFile upload, list, review & delete
+    │   ├── document.option.controller.js      # Public static dropdown options endpoint handler
+    │   ├── document.remark.controller.js      # Document remarks CRUD
+    │   ├── document.replica.controller.js     # File replica proposals & admin review
+    │   ├── document.signature.controller.js   # OTP-based digital signature request & review
+    │   ├── document.sticky.controller.js      # Document sticky notes & approval
+    │   ├── document.workflow.status.controller.js # Aggregated document status list & timeline from DocumentForward
+    │   ├── email.request.controller.js        # Email change requests & Super Admin approval
+    │   ├── employee.controller.js             # Scoped employee onboarding & directory listing
+    │   ├── ministry.controller.js             # Ministry hierarchy CRUD
+    │   ├── notification.controller.js         # Notifications, broadcasts, counts & read receipts
+    │   ├── receipt.controller.js              # Receipt diarization, inbox/sent search, forward & file conversion
+    │   ├── user.controller.js                 # Profile, dashboard summary, permissions & admin creation
+    │   ├── user.status.controller.js          # Break timer start/resume, unified timeline & team summary
+    │   └── virtual.sticky.controller.js       # Personal virtual sticky notes workspace
     ├── middlewares/
-    │   ├── auth.middleware.js              # JWT Bearer verification & active user check
-    │   ├── document.access.middleware.js   # Ministry/department/permission document guard
-    │   ├── error.middleware.js             # 404, Mongoose 11000/ValidationError & centralized error handler
-    │   ├── permission.middleware.js        # Granular `User.permissions` check
-    │   ├── role.middleware.js              # `authorizeRoles(...)` RBAC guard
-    │   └── upload.middleware.js            # Multer file upload & cleanup on error
+    │   ├── auth.middleware.js                 # JWT Bearer verification & active user guard
+    │   ├── document.access.middleware.js      # Ministry/department/permission document access guard
+    │   ├── error.middleware.js                # 404, MongoDB 11000/ValidationError & centralized error handlers
+    │   ├── permission.middleware.js           # Granular `User.permissions` check
+    │   ├── role.middleware.js                 # `authorizeRoles(...)` RBAC guard
+    │   └── upload.middleware.js               # Multer upload storage & error cleanup
     ├── models/
-    │   ├── department.model.js
-    │   ├── document.contact.model.js
-    │   ├── document.file.model.js
-    │   ├── document.forward.model.js
-    │   ├── document.log.model.js
-    │   ├── document.model.js
-    │   ├── document.permission.model.js
-    │   ├── document.remark.model.js
-    │   ├── document.replica.model.js
-    │   ├── document.signature.model.js
-    │   ├── document.sticky.model.js
-    │   ├── document.workflow.status.model.js
-    │   ├── email.request.model.js
-    │   ├── ministry.model.js
-    │   ├── notification.model.js
-    │   ├── notification.read.model.js
-    │   ├── user.model.js
-    │   ├── user.timeline.model.js
-    │   ├── user.timeline.summary.model.js
-    │   └── virtual.sticky.model.js
+    │   ├── department.model.js                # Department schema (ministry-linked)
+    │   ├── document.contact.model.js          # Isolated sender/contact details (`documentId` unique ref)
+    │   ├── document.file.model.js             # Multi-file attachments & approval state
+    │   ├── document.forward.model.js          # Forwarding custody lifecycle (`draft`/`sent`/`recalled`/`received`)
+    │   ├── document.log.model.js              # Immutable document activity audit log
+    │   ├── document.model.js                  # Core document governance & correspondence metadata schema
+    │   ├── document.permission.model.js       # Per-user document access permissions (Pattern B)
+    │   ├── document.remark.model.js           # Document remarks schema
+    │   ├── document.replica.model.js          # Proposed document replicas schema
+    │   ├── document.signature.model.js        # Digital signature OTP & verification audit schema
+    │   ├── document.sticky.model.js           # Document-attached sticky notes schema
+    │   ├── email.request.model.js             # Pending/reviewed email change requests schema
+    │   ├── ministry.model.js                  # Ministry top-level hierarchy schema
+    │   ├── notification.model.js              # Broadcast & targeted notifications schema
+    │   ├── notification.read.model.js         # Per-user notification read receipts schema
+    │   ├── receipt.model.js                   # Diarized Receipt (Dak) schema & TOC file linkage
+    │   ├── user.model.js                      # User account, RBAC, permissions, hidden `currentStatus` & phone index
+    │   ├── user.timeline.model.js             # Individual break/status session logs (`UserTimeline`)
+    │   ├── user.timeline.summary.model.js     # Pre-computed daily & lifetime category rollups (`UserTimelineSummary`)
+    │   └── virtual.sticky.model.js            # Personal virtual sticky notes schema
     ├── routes/
-    │   ├── api.routes.js                   # Master `/api` router
-    │   ├── auth.routes.js                  # `/api/auth`
-    │   ├── department.routes.js            # `/api/departments`
-    │   ├── document.option.routes.js       # `/api/document-options` (public)
-    │   ├── document.routes.js              # `/api/documents`
-    │   ├── document.signature.routes.js    # `/api/documents/:id/signatures`
-    │   ├── document.sticky.routes.js       # `/api/stickies`
+    │   ├── api.routes.js                      # Master `/api` router mount
+    │   ├── auth.routes.js                     # `/api/auth`
+    │   ├── department.routes.js               # `/api/departments`
+    │   ├── document.option.routes.js          # `/api/document-options` (public)
+    │   ├── document.routes.js                 # `/api/documents`
+    │   ├── document.signature.routes.js       # `/api/documents/:id/signatures`
+    │   ├── document.sticky.routes.js          # `/api/stickies`
     │   ├── document.workflow.status.routes.js # `/api/document-statuses`
-    │   ├── email.request.routes.js         # `/api/email-requests`
-    │   ├── employee.routes.js              # `/api/employees`
-    │   ├── mail.routes.js                  # `/api/mail`
-    │   ├── ministry.routes.js              # `/api/ministries`
-    │   ├── notification.routes.js          # `/api/notifications`
-    │   ├── user.routes.js                  # `/api/users`
-    │   ├── user.status.routes.js           # `/api/user-status`
-    │   └── virtual.sticky.routes.js        # `/api/virtual-stickies`
-    └── utils/
-        ├── crypto.util.js
-        ├── database.util.js
-        ├── document.logger.js
-        ├── document.util.js
-        ├── email.template.util.js
-        ├── file.util.js
-        ├── mail.util.js
-        ├── pagination.util.js
-        ├── token.util.js
-        ├── user.util.js
-        └── validator.util.js
+    │   ├── email.request.routes.js            # `/api/email-requests`
+    │   ├── employee.routes.js                 # `/api/employees`
+    │   ├── ministry.routes.js                 # `/api/ministries`
+    │   ├── notification.routes.js             # `/api/notifications`
+    │   ├── receipt.routes.js                  # `/api/receipts`
+    │   ├── user.routes.js                     # `/api/users`
+    │   ├── user.status.routes.js              # `/api/user-status`
+    │   └── virtual.sticky.routes.js           # `/api/virtual-stickies`
+    ├── templates/
+    │   └── emails/                            # Static HTML email templates
+    │       ├── account-created.html
+    │       ├── email-change.html
+    │       ├── password-reset.html
+    │       └── signature-otp.html
+    ├── utils/
+    │   ├── crypto.util.js                     # Secure random token generator & SHA-256 hasher
+    │   ├── database.util.js                   # MongoDB connection helper
+    │   ├── document.logger.js                 # Audit log writer helper
+    │   ├── document.util.js                   # Sequential file number generator (`PREFIX/CODE/YEAR/F-###`)
+    │   ├── email.template.util.js             # Static HTML template loader & HTML-escaped placeholder renderer
+    │   ├── file.util.js                       # Document folder file mover & cleanup utilities
+    │   ├── mail.util.js                       # Nodemailer SMTP/Ethereal transport & email dispatchers
+    │   ├── pagination.util.js                 # Shared `page`/`pageSize` extraction & response formatter
+    │   ├── token.util.js                      # JWT signing & verification helpers
+    │   ├── user.util.js                       # Sequential employee ID generator (`PREFIX/CODE/001`)
+    │   └── validator.util.js                  # Email, phone (10-digit/E.164) & ObjectId validators
+    ├── app.js                                 # Express app, comment-safe JSON parser & error middleware
+    └── server.js                              # HTTP server startup & DB initialization
 ```
 
 ---
@@ -176,7 +181,6 @@ ORG_LOGO_URL=
 | `/api/users` | `POST /ministry-admins`, `POST /department-admins`, `POST /:userId/permissions`, `POST /department/:userId/permissions`, `GET /profile`, `GET /dashboard-summary`, `POST /last-active`, `GET /counts`, `GET /` | Role & Permission scoped | Admin creation, permission toggles, profile, counts |
 | `/api/employees` | `POST /`, `GET /` | Super / Ministry / Dept Admin | Employee onboarding (sequential IDs) & scoped directory |
 | `/api/email-requests` | `POST /`, `GET /my`, `GET /`, `PATCH /:id/review` | Authenticated / Super Admin (`review`) | Email change workflow with approval |
-| `/api/mail` | `POST /send` | Open route | Direct email dispatcher |
 
 ### Documents & Governance (`/api/documents`)
 | Method | Endpoint | Access | Purpose |
@@ -189,24 +193,26 @@ ORG_LOGO_URL=
 | `GET` | `/api/documents/dashboard-summary` | Authenticated | Combined document, approval, and notification dashboard counts |
 | `GET` | `/api/documents/archived` (or `/preserved`) | `canViewMyFiles` | Paginated archived/preserved documents |
 | `GET` | `/api/documents/logs` | Super Admin / Ministry Admin | Global document audit logs |
-| `GET` | `/api/documents/:id` | `canViewMyFiles` + `canView` | Full document details, linked `DocumentContact`, files, forwards, remarks, notings, replicas |
+| `GET` | `/api/documents/:id` | `canViewMyFiles` + `canView` | Full document details, linked `DocumentContact`, files, forwards, remarks, stickies, replicas |
 | `PUT` | `/api/documents/:id/contact` | `canViewMyFiles` + `canView` | Create or update `DocumentContact` (`documentId`-linked) |
 | `PATCH` / `GET` / `POST` / `DELETE` | `/api/documents/:id/permissions*` | Super / Ministry / Dept Admin | Update audience, list paginated permissions, bulk grant, or revoke access |
-| `POST` / `GET` | `/api/documents/:id/forward*` & `/forward/pending-receipt` | Admin (`forward`/`send`/`resend`/`recall`) / Recipient (`receive`) | Multi-stage forwarding lifecycle & physical file receipt tracking |
+| `POST` / `GET` | `/api/documents/:id/forward*` & `/forward/pending-receipt` | Permitted Accessors (`forward`/`send`/`resend`/`recall`) / Recipient (`receive`) | Multi-stage forwarding (`action`, `dueDate`, `notifyThrough`, `intimateTo`) & physical receipt tracking |
+| `POST` / `GET` / `DELETE` | `/api/documents/:id/receipts/available`, `/attach-numbers` & `/receipts` | Permitted Accessors | Search available receipts, attach receipts to File (`receiptIds`, required `remark`/`remarks`), list TOC attachments, or detach |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/remarks*` | Permitted (`canRemark` / `canView`) | Document remarks CRUD |
-| `POST` / `GET` / `PATCH` | `/api/documents/:id/stickies*` & `/api/documents/:id/notings*` | Permitted / Admin (`approve`) | Sticky notes & official notings with approval |
+| `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/stickies*` | Permitted (`canUseStickyNotes`) / Admin (`approve`) | Sticky notes (green/yellow) with edit, approval & send lock |
 | `POST` / `PATCH` / `GET` | `/api/documents/:id/signatures*` | Permitted / Admin (`review`) | Digital signature OTP request, OTP verify, and admin review |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/files*` | `canUploadDocuments` / `canView` / Admin | Multi-file attachments upload, inspect, review, delete |
 | `POST` / `GET` / `PATCH` | `/api/documents/:id/replicas*` & `/api/documents/replicas/:replicaId/review` | `canCreateReplica` / Admin | Suggest document revisions & review replicas |
 | `PATCH` / `DELETE` | `/api/documents/:id/withdraw`, `/archive` (`/preserve`), `/my-access`, `/department`, `/permanent` | Role & Permission scoped | Withdraw, preserve, partial self/dept delete, or Super Admin permanent purge |
-| `GET` / `POST` | `/api/documents/:id/logs` | `canViewMyFiles` + `canView` | Per-document audit history & log creation |
+| `GET` | `/api/documents/:id/logs` | `canViewMyFiles` + `canView` | Per-document auto-recorded audit history |
 
 ### Supporting Modules
 | Base Path | Endpoints | Access | Purpose |
 | :--- | :--- | :--- | :--- |
-| `/api/document-options` | `GET /` (`?optionType=...&mainCategory=...`) | **Public** | Static `{ name, value }` enums (`language`, `forms_of_communication`, `delivery_mode`, `mode`, `sender_type`, `vip`, `main_category`, `sub_category`) |
-| `/api/document-statuses` | `POST /`, `GET /`, `GET /document/:documentId`, `GET/PATCH/DELETE /:id` | Authenticated + Document access | Document workflow status transitions (`draft`, `back`, `approve`, `sent`, `receive`) |
-| `/api/stickies` | `POST /`, `GET /document/:documentId`, `PATCH /:id/approve`, `DELETE /:id` | `canUseStickyNotes` / `canViewMyFiles` | Standalone document sticky note endpoints |
+| `/api/receipts` | `POST /`, `GET /`, `GET /admin`, `GET /:id`, `POST /:id/forward`, `POST /:id/create-file`, `PATCH /:id/close` | Authenticated (`GET /admin`: Admins only) | Diarize Receipts (Dak), Inbox/Created/Sent search, role-scoped admin listing, forward & convert to File |
+| `/api/document-options` | `GET /` (`?optionType=...&mainCategory=...`) | **Public** | Static `{ name, value }` enums (`language`, `forms_of_communication`, `delivery_mode`, `mode`, `sender_type`, `vip`, `main_category`, `sub_category`, `priority`, `forward_action`) |
+| `/api/document-statuses` | `GET /`, `GET /document/:documentId` | Authenticated + Document access | Aggregated workflow status list & per-document timeline from `DocumentForward` (`draft`, `sent`, `resend`, `receive`, `recalled`) |
+| `/api/stickies` | `POST /`, `GET /document/:documentId`, `PATCH /:id`, `PATCH /:id/approve`, `DELETE /:id` | `canUseStickyNotes` / `canViewMyFiles` | Standalone document sticky notes (locked after file send) |
 | `/api/virtual-stickies` | `POST /`, `GET /`, `GET /:noteId`, `PATCH /:noteId`, `DELETE /:noteId` (and `/api/documents/:id/virtual-stickies`) | Authenticated | Personal color-coded pinned virtual sticky notes |
 | `/api/notifications` | `GET /my`, `GET /counts`, `PATCH /mark-all-read`, `GET /`, `POST /`, `GET /:id`, `PATCH /:id/read`, `PATCH/DELETE /:id` | `canViewNotifications` / `canManageReminders` | Broadcast/targeted notifications & read receipts |
 | `/api/user-status` | `POST /break/start`, `POST /break/resume`, `GET /timeline` (supports admin `?userId=`), `GET /team`, `GET /users/:userId/summary` | Authenticated / Admins (`team`, `users/:userId/summary`, `?userId=`) | Live break timer, chronological timeline, team status, and category summaries |

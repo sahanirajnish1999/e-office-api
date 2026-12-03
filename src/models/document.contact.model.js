@@ -6,9 +6,22 @@ const documentContactSchema = new mongoose.Schema(
     documentId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Document',
-      required: [true, 'documentId is required'],
-      unique: true,
-      index: true,
+      default: null,
+    },
+    receiptId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Receipt',
+      default: null,
+    },
+    name: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    designation: {
+      type: String,
+      trim: true,
+      default: '',
     },
     designationOrName: {
       type: String,
@@ -77,6 +90,11 @@ const documentContactSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    fax: {
+      type: String,
+      trim: true,
+      default: '',
+    },
   },
   {
     timestamps: true,
@@ -89,6 +107,15 @@ const documentContactSchema = new mongoose.Schema(
     },
     toObject: { virtuals: true },
   }
+);
+
+documentContactSchema.index(
+  { documentId: 1 },
+  { unique: true, partialFilterExpression: { documentId: { $type: 'objectId' } } }
+);
+documentContactSchema.index(
+  { receiptId: 1 },
+  { unique: true, partialFilterExpression: { receiptId: { $type: 'objectId' } } }
 );
 
 export const DocumentContact = mongoose.model('DocumentContact', documentContactSchema);

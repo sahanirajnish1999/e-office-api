@@ -25,7 +25,7 @@ import { checkPermission } from '../src/middlewares/permission.middleware.js';
 import { sendAccountCreatedEmail, sendSignatureOtpEmail } from '../src/utils/mail.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../src/utils/file.util.js';
 import { listDepartments, updateDepartment, deleteDepartment, getDepartmentById as getDeptById } from '../src/controllers/department.controller.js';
-import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary } from '../src/controllers/user.controller.js';
+import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary, superAdminUpdatePermissions } from '../src/controllers/user.controller.js';
 import { getAllDocumentLogs, getDocumentById, searchAndListDocuments, listDocumentPermissions, getMyDocumentCounts, searchAndListDocumentsAlphabetical, archiveDocument, listArchivedDocuments, forwardDocument, sendDraftForward, resendForward, recallForward, receiveForward, getPendingReceiptForwards } from '../src/controllers/document.controller.js';
 import { generateNextEmployeeId, createEmployee, listEmployees } from '../src/controllers/employee.controller.js';
 import { listReplicas } from '../src/controllers/document.replica.controller.js';
@@ -57,15 +57,9 @@ import {
 import { assignMinistryToDepartment, createDepartment } from '../src/controllers/department.controller.js';
 import { createMinistryAdmin } from '../src/controllers/user.controller.js';
 import { checkDocumentAccess } from '../src/middlewares/document.access.middleware.js';
-import { DocumentWorkflowStatus, VALID_STATUSES } from '../src/models/document.workflow.status.model.js';
 import {
-  createDocumentWorkflowStatus,
   listDocumentWorkflowStatuses,
-  getDocumentWorkflowStatusById,
   getDocumentStatusHistory,
-  updateDocumentWorkflowStatus,
-  deleteDocumentWorkflowStatus,
-  verifyUserDocumentAccess,
 } from '../src/controllers/document.workflow.status.controller.js';
 
 process.env.NODE_ENV = 'test';
@@ -3195,165 +3189,9 @@ describe('Project Tests', () => {
     assert.strictEqual(mockReq.userPermission.canView, true);
   });
 
-  it('should validate DocumentWorkflowStatus model schema definition, enums, and indexes', () => {
-    assert.ok(DocumentWorkflowStatus.schema.paths.documentId, 'Must have documentId');
-    assert.strictEqual(DocumentWorkflowStatus.schema.paths.documentId.options.ref, 'Document');
-    assert.ok(DocumentWorkflowStatus.schema.paths.employeeId, 'Must have employeeId');
-    assert.strictEqual(DocumentWorkflowStatus.schema.paths.employeeId.options.ref, 'User');
-    assert.ok(DocumentWorkflowStatus.schema.paths.status, 'Must have status');
-    assert.deepStrictEqual(
-      DocumentWorkflowStatus.schema.paths.status.enumValues,
-      ['draft', 'back', 'approve', 'sent', 'receive']
-    );
-    assert.ok(DocumentWorkflowStatus.schema.paths.statusUpdateTime, 'Must have statusUpdateTime');
-    assert.ok(DocumentWorkflowStatus.schema.paths.isCurrent, 'Must have isCurrent');
-    assert.strictEqual(DocumentWorkflowStatus.schema.paths.isCurrent.defaultValue, true);
-    assert.ok(DocumentWorkflowStatus.schema.paths.isPhysicalFileReceived, 'Must have isPhysicalFileReceived');
-    assert.strictEqual(DocumentWorkflowStatus.schema.paths.isPhysicalFileReceived.defaultValue, false);
-    assert.ok(DocumentWorkflowStatus.schema.paths.physicalFileReceivedTime, 'Must have physicalFileReceivedTime');
-    assert.ok(DocumentWorkflowStatus.schema.paths.remarks, 'Must have remarks');
-    assert.ok(DocumentWorkflowStatus.schema.paths.departmentId, 'Must have departmentId');
-  });
-
-  it('should verify createDocumentWorkflowStatus enforces document access and creates record', async () => {
-    assert.strictEqual(typeof createDocumentWorkflowStatus, 'function');
-
-    let statusCode = 0;
-    let responseData = null;
-    const mockRes = {
-      status(c) {
-        statusCode = c;
-        return this;
-      },
-      json(d) {
-        responseData = d;
-        return this;
-      },
-    };
-
-    const origFwdFindOne = DocumentForward.findOne;
-    const origPermFindOne = DocumentPermission.findOne;
-    DocumentForward.findOne = async () => null;
-    DocumentPermission.findOne = async () => null;
-
-    // 1. Validation error on missing documentId or status
-    await createDocumentWorkflowStatus({ body: {} }, mockRes, () => {});
-    assert.strictEqual(statusCode, 400);
-    assert.strictEqual(responseData.success, false);
-
-    // 2. Validation error on invalid status
-    await createDocumentWorkflowStatus(
-      { body: { documentId: '650c1f1e1f1e1f1e1f1e5001', status: 'invalid_status' } },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 400);
-    assert.ok(responseData.message.includes('Invalid status'));
-
-    // 3. Document not found
-    const origDocFindById = Document.findById;
-    Document.findById = async () => null;
-    await createDocumentWorkflowStatus(
-      { body: { documentId: '650c1f1e1f1e1f1e1f1e5001', status: 'draft' } },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 404);
-
-    // 4. Employee lacks permission to access document -> 403 Forbidden
-    Document.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e5001',
-      title: 'Confidential Finance Audit',
-      departmentId: '650c1f1e1f1e1f1e1f1e9999',
-      accessControl: 'department_only',
-    });
-
-    await createDocumentWorkflowStatus(
-      {
-        body: { documentId: '650c1f1e1f1e1f1e1f1e5001', status: 'sent' },
-        user: { id: '650c1f1e1f1e1f1e1f1e4001', role: 'employee', departmentId: '650c1f1e1f1e1f1e1f1e3001' },
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 403);
-    assert.strictEqual(responseData.success, false);
-    assert.ok(responseData.message.includes('permission to access'));
-
-    // 5. Authorized employee creates status successfully -> 201 Created
-    Document.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e5001',
-      title: 'Civil Track Modernization',
-      departmentId: '650c1f1e1f1e1f1e1f1e3001',
-      accessControl: 'general',
-    });
-
-    const origStatusUpdateMany = DocumentWorkflowStatus.updateMany;
-    const origStatusCreate = DocumentWorkflowStatus.create;
-    const origStatusFindById = DocumentWorkflowStatus.findById;
-
-    let createdStatusDoc = null;
-    DocumentWorkflowStatus.updateMany = async () => ({ modifiedCount: 1 });
-    DocumentWorkflowStatus.create = async (doc) => {
-      createdStatusDoc = doc;
-      return { _id: '650c1f1e1f1e1f1e1f1e6001', ...doc };
-    };
-    DocumentWorkflowStatus.findById = () => ({
-      populate() {
-        return {
-          populate() {
-            return {
-              populate: async () => ({
-                _id: '650c1f1e1f1e1f1e1f1e6001',
-                documentId: { _id: '650c1f1e1f1e1f1e1f1e5001', title: 'Civil Track Modernization', fileNumber: 'MOR/CIVIL/F-101' },
-                employeeId: { _id: '650c1f1e1f1e1f1e1f1e4001', name: 'Test Officer', employeeId: 'MOR/001' },
-                status: 'receive',
-                remarks: 'Physical file received at desk',
-                isPhysicalFileReceived: true,
-                physicalFileReceivedTime: createdStatusDoc?.physicalFileReceivedTime,
-                isCurrent: true,
-              }),
-            };
-          },
-        };
-      },
-    });
-
-    await createDocumentWorkflowStatus(
-      {
-        body: {
-          documentId: '650c1f1e1f1e1f1e1f1e5001',
-          status: 'receive',
-          remarks: 'Physical file received at desk',
-          isPhysicalFileReceived: true,
-        },
-        user: { id: '650c1f1e1f1e1f1e1f1e4001', role: 'employee', departmentId: '650c1f1e1f1e1f1e1f1e3001' },
-      },
-      mockRes,
-      () => {}
-    );
-
-    Document.findById = origDocFindById;
-    DocumentForward.findOne = origFwdFindOne;
-    DocumentPermission.findOne = origPermFindOne;
-    DocumentWorkflowStatus.updateMany = origStatusUpdateMany;
-    DocumentWorkflowStatus.create = origStatusCreate;
-    DocumentWorkflowStatus.findById = origStatusFindById;
-
-    assert.strictEqual(statusCode, 201);
-    assert.strictEqual(responseData.success, true);
-    assert.strictEqual(responseData.data.status, 'receive');
-    assert.strictEqual(responseData.data.isCurrent, true);
-    assert.strictEqual(createdStatusDoc.isPhysicalFileReceived, true);
-    assert.ok(createdStatusDoc.physicalFileReceivedTime instanceof Date);
-  });
-
-  it('should verify DocumentWorkflowStatus controllers: list, getById, history, update, and delete', async () => {
+  it('should aggregate listDocumentWorkflowStatuses from DocumentForward in a single DB roundtrip', async () => {
     assert.strictEqual(typeof listDocumentWorkflowStatuses, 'function');
-    assert.strictEqual(typeof getDocumentWorkflowStatusById, 'function');
-    assert.strictEqual(typeof getDocumentStatusHistory, 'function');
-    assert.strictEqual(typeof updateDocumentWorkflowStatus, 'function');
-    assert.strictEqual(typeof deleteDocumentWorkflowStatus, 'function');
+    assert.ok(DocumentForward.schema.paths.receiveRemarks, 'DocumentForward must include receiveRemarks');
 
     let statusCode = 0;
     let responseData = null;
@@ -3368,45 +3206,39 @@ describe('Project Tests', () => {
       },
     };
 
-    // 1. listDocumentWorkflowStatuses for Super Admin
-    const origCount = DocumentWorkflowStatus.countDocuments;
-    const origFind = DocumentWorkflowStatus.find;
-    const origFindById = DocumentWorkflowStatus.findById;
+    const origFwdAggregate = DocumentForward.aggregate;
+    const origDocAggregate = Document.aggregate;
 
-    DocumentWorkflowStatus.countDocuments = async () => 1;
-    DocumentWorkflowStatus.find = () => ({
-      populate() {
-        return {
-          populate() {
-            return {
-              populate() {
-                return {
-                  sort() {
-                    return {
-                      skip() {
-                        return {
-                          limit: async () => [
-                            {
-                              _id: '650c1f1e1f1e1f1e1f1e6001',
-                              status: 'approve',
-                              isCurrent: true,
-                            },
-                          ],
-                        };
-                      },
-                    };
-                  },
-                };
-              },
-            };
-          },
-        };
-      },
-    });
+    let capturedFwdPipeline = null;
+    DocumentForward.aggregate = async (pipeline) => {
+      capturedFwdPipeline = pipeline;
+      return [
+        {
+          totalCount: [{ total: 1 }],
+          paginatedData: [
+            {
+              _id: '650c1f1e1f1e1f1e1f1e6001',
+              documentId: { _id: '650c1f1e1f1e1f1e1f1e5001', title: 'Civil Track Modernization', fileNumber: 'MOR/CIVIL/F-101', status: 'active' },
+              fromDepartmentId: { _id: '650c1f1e1f1e1f1e1f1e3001', name: 'Civil', code: 'CIV' },
+              targetDepartmentId: { _id: '650c1f1e1f1e1f1e1f1e3002', name: 'Finance', code: 'FIN' },
+              forwardedBy: { _id: '650c1f1e1f1e1f1e1f1e4001', name: 'Sender Officer' },
+              receivedBy: { _id: '650c1f1e1f1e1f1e1f1e4002', name: 'Finance Officer' },
+              status: 'receive',
+              effectiveRemarks: 'Physical file received at desk',
+              statusUpdateTime: new Date('2026-12-01T10:00:00.000Z'),
+              isCurrent: true,
+              isPhysicalFileReceived: true,
+              physicalFileReceivedTime: new Date('2026-12-01T10:00:00.000Z'),
+            },
+          ],
+        },
+      ];
+    };
 
+    // 1. Cross-document listing uses a single DocumentForward $facet aggregation
     await listDocumentWorkflowStatuses(
       {
-        query: { page: '1', pageSize: '10' },
+        query: { page: '1', pageSize: '10', status: 'received', isCurrent: 'true' },
         user: { role: 'super_admin' },
       },
       mockRes,
@@ -3416,31 +3248,101 @@ describe('Project Tests', () => {
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(responseData.success, true);
     assert.strictEqual(responseData.total, 1);
+    assert.strictEqual(responseData.data[0].status, 'receive');
+    assert.strictEqual(responseData.data[0].remarks, 'Physical file received at desk');
+    assert.strictEqual(responseData.data[0].isCurrent, true);
+    assert.strictEqual(responseData.data[0].employeeId.name, 'Finance Officer');
+    assert.ok(capturedFwdPipeline.some((s) => s.$facet), 'Must use single $facet aggregation pipeline');
 
-    // 2. getDocumentStatusHistory
-    const origDocFindById = Document.findById;
-    Document.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e5001',
-      title: 'Civil Track Modernization',
-      fileNumber: 'MOR/CIVIL/F-101',
-      departmentId: '650c1f1e1f1e1f1e1f1e3001',
-      accessControl: 'general',
-    });
-
-    DocumentWorkflowStatus.find = () => ({
-      populate() {
-        return {
-          populate() {
-            return {
-              sort: async () => [
-                { _id: '650c1f1e1f1e1f1e1f1e6002', status: 'approve', isCurrent: true },
-                { _id: '650c1f1e1f1e1f1e1f1e6001', status: 'sent', isCurrent: false },
-              ],
-            };
-          },
-        };
+    // 2. Rejects unauthorized employee when ?documentId= is specified
+    Document.aggregate = async () => [
+      {
+        _id: '650c1f1e1f1e1f1e1f1e5001',
+        title: 'Restricted Audit',
+        departmentId: '650c1f1e1f1e1f1e1f1e9999',
+        accessControl: 'department_only',
+        _userPerms: [],
+        _accessForwards: [],
       },
-    });
+    ];
+
+    await listDocumentWorkflowStatuses(
+      {
+        query: { documentId: '650c1f1e1f1e1f1e1f1e5001' },
+        user: { id: '650c1f1e1f1e1f1e1f1e4001', role: 'employee', departmentId: '650c1f1e1f1e1f1e1f1e3001' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    DocumentForward.aggregate = origFwdAggregate;
+    Document.aggregate = origDocAggregate;
+  });
+
+  it('should return getDocumentStatusHistory using single-roundtrip Document + DocumentForward aggregation', async () => {
+    assert.strictEqual(typeof getDocumentStatusHistory, 'function');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origDocAggregate = Document.aggregate;
+
+    // 1. Invalid ObjectId returns 400
+    await getDocumentStatusHistory(
+      { params: { documentId: 'invalid-id' }, user: { role: 'super_admin' } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    // 2. Single aggregation returns populated timeline sorted newest-first
+    let capturedTimelinePipeline = null;
+    Document.aggregate = async (pipeline) => {
+      capturedTimelinePipeline = pipeline;
+      return [
+        {
+          _id: '650c1f1e1f1e1f1e1f1e5001',
+          title: 'Civil Track Modernization',
+          fileNumber: 'MOR/CIVIL/F-101',
+          status: 'active',
+          departmentId: '650c1f1e1f1e1f1e1f1e3001',
+          accessControl: 'general',
+          currentHolderId: '650c1f1e1f1e1f1e1f1e4002',
+          forwards: [
+            {
+              _id: '650c1f1e1f1e1f1e1f1e6002',
+              status: 'receive',
+              effectiveRemarks: 'Accepted custody at Technical Desk',
+              receivedBy: { _id: '650c1f1e1f1e1f1e1f1e4002', name: 'Tech Officer' },
+              targetDepartmentId: { _id: '650c1f1e1f1e1f1e1f1e3002', name: 'Technical', code: 'TECH' },
+              isPhysicalFileReceived: true,
+              receivedTime: new Date('2026-12-01T11:00:00.000Z'),
+              statusUpdateTime: new Date('2026-12-01T11:00:00.000Z'),
+            },
+            {
+              _id: '650c1f1e1f1e1f1e1f1e6001',
+              status: 'sent',
+              effectiveRemarks: 'Forwarded for review',
+              forwardedBy: { _id: '650c1f1e1f1e1f1e1f1e4001', name: 'Civil Admin' },
+              targetDepartmentId: { _id: '650c1f1e1f1e1f1e1f1e3001', name: 'Civil', code: 'CIV' },
+              sentAt: new Date('2026-12-01T09:00:00.000Z'),
+              statusUpdateTime: new Date('2026-12-01T09:00:00.000Z'),
+            },
+          ],
+        },
+      ];
+    };
 
     await getDocumentStatusHistory(
       {
@@ -3454,80 +3356,13 @@ describe('Project Tests', () => {
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(responseData.success, true);
     assert.strictEqual(responseData.data.totalHistory, 2);
-    assert.strictEqual(responseData.data.document.currentStatus, 'approve');
+    assert.strictEqual(responseData.data.document.currentStatus, 'receive');
+    assert.strictEqual(responseData.data.history[0].isCurrent, true);
+    assert.strictEqual(responseData.data.history[1].isCurrent, false);
+    assert.strictEqual(responseData.data.history[0].remarks, 'Accepted custody at Technical Desk');
+    assert.ok(capturedTimelinePipeline.some((s) => s.$lookup?.from === 'documentforwards'));
 
-    // 3. updateDocumentWorkflowStatus
-    const fakeStatus = {
-      _id: '650c1f1e1f1e1f1e1f1e6001',
-      employeeId: '650c1f1e1f1e1f1e1f1e4001',
-      status: 'sent',
-      remarks: 'Initial remarks',
-      save: async function () { return this; },
-      populate() {
-        return {
-          populate() {
-            return {
-              populate: async () => ({
-                ...fakeStatus,
-                status: 'receive',
-                remarks: 'Received at desk',
-                isPhysicalFileReceived: fakeStatus.isPhysicalFileReceived,
-                physicalFileReceivedTime: fakeStatus.physicalFileReceivedTime,
-              }),
-            };
-          },
-        };
-      },
-    };
-
-    DocumentWorkflowStatus.findById = () => fakeStatus;
-
-    await updateDocumentWorkflowStatus(
-      {
-        params: { id: '650c1f1e1f1e1f1e1f1e6001' },
-        body: { status: 'receive', remarks: 'Received at desk', isPhysicalFileReceived: true },
-        user: { id: '650c1f1e1f1e1f1e1f1e4001', role: 'employee' },
-      },
-      mockRes,
-      () => {}
-    );
-
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.success, true);
-    assert.strictEqual(fakeStatus.isPhysicalFileReceived, true);
-    assert.ok(fakeStatus.physicalFileReceivedTime instanceof Date);
-    assert.strictEqual(responseData.success, true);
-
-    // 4. deleteDocumentWorkflowStatus
-    const origFindByIdAndDelete = DocumentWorkflowStatus.findByIdAndDelete;
-    DocumentWorkflowStatus.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e6001',
-      employeeId: '650c1f1e1f1e1f1e1f1e4001',
-      isCurrent: true,
-      documentId: '650c1f1e1f1e1f1e1f1e5001',
-    });
-    DocumentWorkflowStatus.findByIdAndDelete = async () => ({ _id: '650c1f1e1f1e1f1e1f1e6001' });
-    DocumentWorkflowStatus.findOne = () => ({
-      sort: async () => null,
-    });
-
-    await deleteDocumentWorkflowStatus(
-      {
-        params: { id: '650c1f1e1f1e1f1e1f1e6001' },
-        user: { id: '650c1f1e1f1e1f1e1f1e4001', role: 'employee' },
-      },
-      mockRes,
-      () => {}
-    );
-
-    assert.strictEqual(statusCode, 200);
-    assert.strictEqual(responseData.success, true);
-
-    DocumentWorkflowStatus.countDocuments = origCount;
-    DocumentWorkflowStatus.find = origFind;
-    DocumentWorkflowStatus.findById = origFindById;
-    DocumentWorkflowStatus.findByIdAndDelete = origFindByIdAndDelete;
-    Document.findById = origDocFindById;
+    Document.aggregate = origDocAggregate;
   });
 
   it('should verify forwardDocument supports targetUserId, auto-sets targetDepartmentId, and auto-grants permission', async () => {
@@ -3708,7 +3543,6 @@ describe('Project Tests', () => {
     const origDeptFindById = Department.findById;
     const origPermFindOneAndUpdate = DocumentPermission.findOneAndUpdate;
     const origLogCreate = DocumentLog.create;
-    const origWorkflowCreate = DocumentWorkflowStatus.create;
     const origNotifCreate = Notification.create;
     const origNotifUpdateMany = Notification.updateMany;
 
@@ -3736,12 +3570,6 @@ describe('Project Tests', () => {
       return update.$set;
     };
 
-    let capturedWorkflowStatuses = [];
-    DocumentWorkflowStatus.create = async (statusDoc) => {
-      capturedWorkflowStatuses.push(statusDoc);
-      return { _id: '650c1f1e1f1e1f1e1f1e9001', ...statusDoc };
-    };
-
     const mockTechUser = {
       _id: '650c1f1e1f1e1f1e1f1e4003',
       name: 'Technical Officer',
@@ -3764,7 +3592,7 @@ describe('Project Tests', () => {
     Document.findById = async () => mockDocument;
 
     // --- STEP 1: Draft Forward ---
-    // Must NOT create DocumentPermission, must NOT create DocumentLog (no draft log), must NOT create DocumentWorkflowStatus
+    // Must NOT create DocumentPermission or DocumentLog (no draft log)
     let storedForward = null;
     DocumentForward.create = async (doc) => {
       storedForward = {
@@ -3809,7 +3637,6 @@ describe('Project Tests', () => {
     assert.strictEqual(storedForward.status, 'draft');
     assert.strictEqual(capturedPerms.length, 0, 'No permissions should be granted for draft');
     assert.strictEqual(capturedLogs.length, 0, 'No draft log should be created');
-    assert.strictEqual(capturedWorkflowStatuses.length, 0, 'No workflow status should be created for draft');
     assert.strictEqual(capturedNotifications.length, 0, 'No notification should be sent for draft');
 
     // --- STEP 2: Dispatch Draft Forward (Send) ---
@@ -3830,7 +3657,6 @@ describe('Project Tests', () => {
     assert.strictEqual(capturedPerms.length, 0, 'Still no permissions granted before receive');
     assert.strictEqual(capturedLogs.length, 1, 'File Forwarded log must be created on send');
     assert.strictEqual(capturedLogs[0].action, 'File Forwarded');
-    assert.strictEqual(capturedWorkflowStatuses.length, 0, 'Still no workflow status before receive');
     assert.strictEqual(capturedNotifications.length, 1, 'Notification must be sent to recipient on forward');
     assert.ok(capturedNotifications[0].title.includes('File Forwarded'));
     assert.strictEqual(capturedNotifications[0].targetUser, '650c1f1e1f1e1f1e1f1e4003');
@@ -3853,7 +3679,6 @@ describe('Project Tests', () => {
     assert.strictEqual(storedForward.priority, 'immediate');
     assert.strictEqual(capturedLogs.length, 2, 'File Resent log must be created');
     assert.strictEqual(capturedLogs[1].action, 'File Resent');
-    assert.strictEqual(capturedWorkflowStatuses.length, 0, 'Still no workflow status on resend');
     assert.strictEqual(capturedNotifications.length, 2, 'Reminder notification must be sent on resend');
     assert.ok(capturedNotifications[1].title.includes('File Forward Reminder'));
 
@@ -3943,10 +3768,10 @@ describe('Project Tests', () => {
     assert.strictEqual(capturedPerms[0].userId, '650c1f1e1f1e1f1e1f1e4003');
     assert.strictEqual(capturedPerms[0].permissions.canView, true);
 
-    // Workflow status MUST be created now
-    assert.strictEqual(capturedWorkflowStatuses.length, 1, 'DocumentWorkflowStatus created on receive');
-    assert.strictEqual(capturedWorkflowStatuses[0].status, 'receive');
-    assert.strictEqual(capturedWorkflowStatuses[0].isPhysicalFileReceived, true);
+    // Forward record and derived workflowStatus view MUST reflect receipt
+    assert.strictEqual(storedForward.receiveRemarks, 'Received and file accepted for inspection');
+    assert.strictEqual(responseData.data.workflowStatus.status, 'receive');
+    assert.strictEqual(responseData.data.workflowStatus.isPhysicalFileReceived, true);
 
     // DocumentLog MUST record 'File Received'
     assert.strictEqual(capturedLogs.length, 4);
@@ -3977,7 +3802,6 @@ describe('Project Tests', () => {
     Department.findById = origDeptFindById;
     DocumentPermission.findOneAndUpdate = origPermFindOneAndUpdate;
     DocumentLog.create = origLogCreate;
-    DocumentWorkflowStatus.create = origWorkflowCreate;
     Notification.create = origNotifCreate;
     Notification.updateMany = origNotifUpdateMany;
   });
@@ -4630,25 +4454,45 @@ describe('User Current Status & Timeline Tracker (UserTimeline + UserTimelineSum
   });
 });
 
-describe('Document Correspondence Metadata & DocumentContact Model', () => {
-  it('defines communication metadata fields on Document and isolates contact fields into DocumentContact with only documentId ref', async () => {
+describe('Document File Classification, Receipt Key Removal & DocumentContact Model', () => {
+  it('defines file classification + currentHolderId on Document, excludes Receipt-only keys, and keeps DocumentContact isolated', async () => {
     const { Document } = await import('../src/models/document.model.js');
     const { DocumentContact } = await import('../src/models/document.contact.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
 
     const docPaths = Object.keys(Document.schema.paths);
     for (const field of [
+      'nature',
+      'fileType',
       'language',
+      'mainCategory',
+      'subCategory',
+      'currentHolderId',
+    ]) {
+      assert.ok(docPaths.includes(field), `Document schema must include '${field}'`);
+    }
+
+    for (const removedReceiptField of [
       'formsOfCommunication',
       'deliveryMode',
       'mode',
       'number',
       'senderType',
       'vip',
-      'mainCategory',
-      'subCategory',
     ]) {
-      assert.ok(docPaths.includes(field), `Document schema must include '${field}'`);
+      assert.strictEqual(
+        Document.schema.paths[removedReceiptField],
+        undefined,
+        `Document schema must not retain Receipt field '${removedReceiptField}'`
+      );
+      if (removedReceiptField !== 'mode') {
+        assert.ok(
+          Receipt.schema.paths[removedReceiptField],
+          `Receipt schema must keep '${removedReceiptField}'`
+        );
+      }
     }
+    assert.ok(Receipt.schema.paths.nature, "Receipt schema must keep 'nature'");
 
     const contactPaths = Object.keys(DocumentContact.schema.paths);
     for (const field of [
@@ -4670,7 +4514,7 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     assert.strictEqual(DocumentContact.schema.paths.departmentId, undefined);
   });
 
-  it('saves Document metadata + DocumentContact on createDocument, validates mobile/email, and supports upsertDocumentContact', async () => {
+  it('saves Document file fields (without Receipt contactDetails) on createDocument and preserves upsertDocumentContact', async () => {
     const { Document } = await import('../src/models/document.model.js');
     const { DocumentContact } = await import('../src/models/document.contact.model.js');
     const { Department } = await import('../src/models/department.model.js');
@@ -4683,7 +4527,6 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     const origDeptFindById = Department.findById;
     const origDocFindOne = Document.findOne;
     const origDocCreate = Document.create;
-    const origContactCreate = DocumentContact.create;
     const origContactFindOneAndUpdate = DocumentContact.findOneAndUpdate;
     const origPermInsertMany = DocumentPermission.insertMany;
     const origLogCreate = DocumentLog.create;
@@ -4700,10 +4543,6 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     Document.create = async (data) => {
       savedDoc = { ...data, toObject: () => ({ ...data }) };
       return savedDoc;
-    };
-    DocumentContact.create = async (data) => {
-      savedContact = { _id: '650c1f1e1f1e1f1e1f1e8881', ...data };
-      return savedContact;
     };
     DocumentContact.findOneAndUpdate = async (query, update) => {
       savedContact = { _id: '650c1f1e1f1e1f1e1f1e8881', ...query, ...update.$set };
@@ -4725,16 +4564,15 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
       },
     };
 
-    // 1. Reject invalid contact mobile
+    // 1. Reject invalid nature on createDocument
     await createDocument(
       {
         body: {
           fileNumber: 'MOR/CIVIL/2026/F-777',
           title: 'Test Dispatch',
           subject: 'Subject',
-          registrationDate: '2026-11-30',
+          nature: 'invalid_nature',
           departmentId: '650c1f1e1f1e1f1e1f1e2001',
-          contactDetails: { mobile: '123' },
         },
         user: { id: '650c1f1e1f1e1f1e1f1e1001', role: 'super_admin' },
       },
@@ -4743,7 +4581,7 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     );
     assert.strictEqual(statusCode, 400);
 
-    // 2. Create document with all correspondence metadata + contactDetails
+    // 2. Create document with File fields (and verify Receipt-only keys are ignored)
     await createDocument(
       {
         body: {
@@ -4752,27 +4590,14 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
           subject: 'Gauge conversion proposal',
           registrationDate: '2026-11-30',
           departmentId: '650c1f1e1f1e1f1e1f1e2001',
+          nature: 'physical',
+          fileType: 'sfs',
           language: 'English',
-          formsOfCommunication: 'DO Letter',
-          deliveryMode: 'Speed Post',
-          mode: 'Physical',
-          number: 'COMM-991',
-          senderType: 'Ministry',
-          vip: 'Minister',
           mainCategory: 'Infrastructure',
           subCategory: 'Tracks',
-          contactDetails: JSON.stringify({
-            designationOrName: 'Joint Secretary',
-            organization: 'Ministry of Railways',
-            mobile: '98765-43210',
-            email: 'JS.RAIL@GOV.IN',
-            address: 'Rail Bhavan',
-            country: 'India',
-            state: 'Delhi',
-            city: 'New Delhi',
-            pincode: '110001',
-            landline: '011-23389155',
-          }),
+          formsOfCommunication: 'DO Letter',
+          deliveryMode: 'Speed Post',
+          vip: 'Minister',
         },
         user: { id: '650c1f1e1f1e1f1e1f1e1001', role: 'super_admin' },
         headers: {},
@@ -4782,21 +4607,17 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     );
 
     assert.strictEqual(statusCode, 201);
+    assert.strictEqual(savedDoc.nature, 'physical');
+    assert.strictEqual(savedDoc.fileType, 'sfs');
     assert.strictEqual(savedDoc.language, 'English');
-    assert.deepStrictEqual(savedDoc.formsOfCommunication, ['DO Letter']);
-    assert.strictEqual(savedDoc.deliveryMode, 'Speed Post');
-    assert.strictEqual(savedDoc.mode, 'Physical');
-    assert.strictEqual(savedDoc.number, 'COMM-991');
-    assert.strictEqual(savedDoc.senderType, 'Ministry');
-    assert.strictEqual(savedDoc.vip, 'Minister');
     assert.strictEqual(savedDoc.mainCategory, 'Infrastructure');
     assert.strictEqual(savedDoc.subCategory, 'Tracks');
-    assert.strictEqual(responseData.data.contactDetails.documentId, savedDoc._id);
-    assert.strictEqual(responseData.data.contactDetails.mobile, '9876543210');
-    assert.strictEqual(responseData.data.contactDetails.email, 'js.rail@gov.in');
-    assert.strictEqual(responseData.data.contactDetails.pincode, '110001');
+    assert.strictEqual(savedDoc.currentHolderId, '650c1f1e1f1e1f1e1f1e1001');
+    assert.strictEqual(savedDoc.formsOfCommunication, undefined);
+    assert.strictEqual(savedDoc.deliveryMode, undefined);
+    assert.strictEqual(savedDoc.vip, undefined);
 
-    // 3. Upsert contact details directly
+    // 3. Upsert contact details directly remains intact as optional extra endpoint
     await upsertDocumentContact(
       {
         params: { id: savedDoc._id },
@@ -4817,7 +4638,6 @@ describe('Document Correspondence Metadata & DocumentContact Model', () => {
     Department.findById = origDeptFindById;
     Document.findOne = origDocFindOne;
     Document.create = origDocCreate;
-    DocumentContact.create = origContactCreate;
     DocumentContact.findOneAndUpdate = origContactFindOneAndUpdate;
     DocumentPermission.insertMany = origPermInsertMany;
     DocumentLog.create = origLogCreate;
@@ -4840,6 +4660,8 @@ describe('Document Dropdown Options (Static Enum Config)', () => {
     assert.ok(DOCUMENT_OPTION_TYPES.includes('vip'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('main_category'));
     assert.ok(DOCUMENT_OPTION_TYPES.includes('sub_category'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('priority'));
+    assert.ok(DOCUMENT_OPTION_TYPES.includes('forward_action'));
 
     let statusCode = 0;
     let responseData = null;
@@ -4889,5 +4711,1538 @@ describe('Document Dropdown Options (Static Enum Config)', () => {
     getDocumentOptions({ query: { optionType: 'invalid_type' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 400);
     assert.strictEqual(responseData.success, false);
+  });
+});
+
+describe('e-Office Receipt, File Create, Sticky Lock & Forward Options', () => {
+  it('supports description-only File Create, green sticky edit/lock on forward, and Receipt -> TOC attach / create-file', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { DocumentForward } = await import('../src/models/document.forward.model.js');
+    const { DocumentContact } = await import('../src/models/document.contact.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentLog } = await import('../src/models/document.log.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { User } = await import('../src/models/user.model.js');
+    const { Notification } = await import('../src/models/notification.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { DocumentReceipt } = await import('../src/models/document.receipt.model.js');
+    const {
+      createDocument,
+      forwardDocument,
+      attachReceiptNumbersToFile,
+    } = await import('../src/controllers/document.controller.js');
+    const { updateSticky, deleteSticky } = await import(
+      '../src/controllers/document.sticky.controller.js'
+    );
+    const {
+      createReceipt,
+      createFileFromReceipt,
+    } = await import('../src/controllers/receipt.controller.js');
+
+    const origDeptFindById = Department.findById;
+    const origDocFindOne = Document.findOne;
+    const origDocCreate = Document.create;
+    const origPermInsertMany = DocumentPermission.insertMany;
+    const origPermCreate = DocumentPermission.create;
+    const origLogCreate = DocumentLog.create;
+    const origStickyFindById = DocumentSticky.findById;
+    const origStickyFindByIdAndDelete = DocumentSticky.findByIdAndDelete;
+    const origStickyUpdateMany = DocumentSticky.updateMany;
+    const origFwdFindOne = DocumentForward.findOne;
+    const origFwdCreate = DocumentForward.create;
+    const origFwdFindById = DocumentForward.findById;
+    const origUserFindById = User.findById;
+    const origNotifCreate = Notification.create;
+    const origContactCreate = DocumentContact.create;
+    const origContactFindOne = DocumentContact.findOne;
+    const origReceiptFindOne = Receipt.findOne;
+    const origReceiptCreate = Receipt.create;
+    const origReceiptFind = Receipt.find;
+    const origReceiptUpdateMany = Receipt.updateMany;
+    const origReceiptFindById = Receipt.findById;
+
+    const deptId = '650c1f1e1f1e1f1e1f1e2001';
+    const userId = '650c1f1e1f1e1f1e1f1e1001';
+    const targetUserId = '650c1f1e1f1e1f1e1f1e1002';
+
+    Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+    User.findById = (id) => ({
+      populate: async () => ({
+        _id: id,
+        name: 'Ramesh AD',
+        employeeId: 'MOR/ENG/002',
+        departmentId: { _id: deptId, name: 'Engineering', code: 'ENG' },
+      }),
+    });
+    Document.findOne = async () => null;
+    Document.create = async (data) => ({ ...data, toObject: () => ({ ...data }) });
+    DocumentPermission.insertMany = async () => [];
+    DocumentPermission.create = async (d) => d;
+    DocumentLog.create = async (d) => d;
+    Notification.create = async (d) => d;
+    DocumentContact.create = async (d) => ({ _id: '650c1f1e1f1e1f1e1f1e8801', ...d });
+    DocumentContact.findOne = () => ({ lean: async () => null });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    // 1. File Create using description + nature + fileType + remarks + references + most_immediate priority (no title needed)
+    await createDocument(
+      {
+        body: {
+          description: 'Track Electrification Estimate',
+          nature: 'electronic',
+          fileType: 'non_sfs',
+          priority: 'most_immediate',
+          remarks: 'Opening estimate file',
+          previousReferences: ['MOR/ENG/2025/F-009'],
+          laterReferences: [],
+          mainCategory: 'Infrastructure',
+          language: 'English',
+          departmentId: deptId,
+          fileNumber: 'MOR/ENG/2026/F-050',
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.title, 'Track Electrification Estimate');
+    assert.strictEqual(responseData.data.subject, 'Track Electrification Estimate');
+    assert.strictEqual(responseData.data.nature, 'electronic');
+    assert.strictEqual(responseData.data.fileType, 'non_sfs');
+    assert.strictEqual(responseData.data.priority, 'most_immediate');
+    assert.deepStrictEqual(responseData.data.previousReferences, ['MOR/ENG/2025/F-009']);
+
+    const createdDoc = responseData.data;
+
+    // 2. Green Sticky edit works while unlocked, then auto-locks once forwarded as 'sent'
+    const greenSticky = {
+      _id: '650c1f1e1f1e1f1e1f1e7101',
+      documentId: createdDoc._id,
+      userId,
+      createdBy: userId,
+      color: 'green',
+      note: 'Initial green note',
+      isLocked: false,
+      lockedAt: null,
+      save: async () => greenSticky,
+    };
+    DocumentSticky.findById = async () => greenSticky;
+    DocumentSticky.findByIdAndDelete = async () => greenSticky;
+    DocumentSticky.updateMany = async (q, update) => {
+      if (update?.$set?.isLocked) {
+        greenSticky.isLocked = true;
+        greenSticky.lockedAt = update.$set.lockedAt;
+      }
+      return { modifiedCount: 1 };
+    };
+
+    await updateSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        body: { note: 'Edited green note before send' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(greenSticky.note, 'Edited green note before send');
+
+    // Forward document with new Send options (action, dueDate, notifyThrough, intimateTo, out_today)
+    DocumentForward.findOne = async () => null;
+    DocumentForward.create = async (d) => ({ _id: '650c1f1e1f1e1f1e1f1e6101', ...d });
+    DocumentForward.findById = () => ({
+      populate: () => ({
+        populate: () => ({
+          populate: async () => null,
+        }),
+      }),
+    });
+
+    await forwardDocument(
+      {
+        document: createdDoc,
+        body: {
+          targetUserId,
+          priority: 'Out Today',
+          action: 'Approved for Closure',
+          dueDate: '2026-12-20',
+          notifyThrough: { email: true, sms: true },
+          intimateTo: [userId],
+          remarks: 'Approved and sent',
+          status: 'sent',
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.priority, 'out_today');
+    assert.strictEqual(responseData.data.action, 'approved_for_closure');
+    assert.strictEqual(responseData.data.notifyThrough.email, true);
+    assert.strictEqual(responseData.data.notifyThrough.sms, true);
+    assert.strictEqual(greenSticky.isLocked, true);
+
+    // Locked green sticky rejects subsequent edit & delete with 403
+    await updateSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        body: { note: 'Attempted edit after send' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    await deleteSticky(
+      {
+        params: { id: createdDoc._id.toString(), stickyId: greenSticky._id },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    // 3. Receipt Create + Attach Receipt(s) to File TOC + Create File from Receipt
+    const storedReceipts = [];
+    Receipt.findOne = async () => null;
+    Receipt.create = async (d) => {
+      const rec = {
+        ...d,
+        attachedToFileId: null,
+        save: async () => rec,
+        toObject: () => ({ ...rec }),
+      };
+      storedReceipts.push(rec);
+      return rec;
+    };
+    Receipt.find = (q) => {
+      const matched = storedReceipts.filter((r) =>
+        q._id?.$in?.some((id) => id.toString() === r._id.toString())
+      );
+      return {
+        lean: async () => matched,
+        then: (resolve) => Promise.resolve(matched).then(resolve),
+      };
+    };
+    Receipt.updateMany = async (q, update) => {
+      for (const r of storedReceipts) {
+        if (q._id?.$in?.some((id) => id.toString() === r._id.toString())) {
+          Object.assign(r, update.$set);
+        }
+      }
+      return { modifiedCount: storedReceipts.length };
+    };
+    Receipt.findById = async (id) =>
+      storedReceipts.find((r) => r._id.toString() === id.toString()) || null;
+
+    await createReceipt(
+      {
+        body: {
+          nature: 'electronic',
+          subject: 'Railway Board Sanction Letter',
+          departmentId: deptId,
+          number: 'RB/2026/11',
+          modeNumber: 'SP-9901',
+          contactDetails: {
+            name: 'A. Verma',
+            designation: 'Director',
+            mobile: '9876543210',
+            email: 'verma@gov.in',
+            fax: '011-23380001',
+          },
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.contactDetails.fax, '011-23380001');
+    const origDocReceiptFind = DocumentReceipt.find;
+    const origDocReceiptInsertMany = DocumentReceipt.insertMany;
+    const attachedDocReceipts = [];
+    DocumentReceipt.find = async () => [];
+    DocumentReceipt.insertMany = async (docs) => {
+      attachedDocReceipts.push(...docs);
+      return docs;
+    };
+
+    const r1 = storedReceipts[0];
+
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptIds: [r1._id.toString()], remarks: 'Attached to TOC', markedAs: 'FR' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(attachedDocReceipts.length, 1);
+    assert.strictEqual(attachedDocReceipts[0].receiptId.toString(), r1._id.toString());
+    assert.strictEqual(r1.status, 'attached');
+    assert.strictEqual(r1.attachedToFileId.toString(), createdDoc._id.toString());
+
+    // Second receipt -> createFileFromReceipt
+    await createReceipt(
+      {
+        body: {
+          subject: 'Zone Budget Proposal',
+          departmentId: deptId,
+        },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    const r2 = storedReceipts[1];
+
+    await createFileFromReceipt(
+      {
+        params: { id: r2._id.toString() },
+        body: { remarks: 'Opened new file directly from receipt' },
+        user: { id: userId, role: 'super_admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.document.subject, 'Zone Budget Proposal');
+    assert.strictEqual(r2.status, 'attached');
+
+    // Restore stubs
+    Department.findById = origDeptFindById;
+    Document.findOne = origDocFindOne;
+    Document.create = origDocCreate;
+    DocumentPermission.insertMany = origPermInsertMany;
+    DocumentPermission.create = origPermCreate;
+    DocumentLog.create = origLogCreate;
+    DocumentSticky.findById = origStickyFindById;
+    DocumentSticky.findByIdAndDelete = origStickyFindByIdAndDelete;
+    DocumentSticky.updateMany = origStickyUpdateMany;
+    DocumentForward.findOne = origFwdFindOne;
+    DocumentForward.create = origFwdCreate;
+    DocumentForward.findById = origFwdFindById;
+    User.findById = origUserFindById;
+    Notification.create = origNotifCreate;
+    DocumentContact.create = origContactCreate;
+    DocumentContact.findOne = origContactFindOne;
+    Receipt.findOne = origReceiptFindOne;
+    Receipt.create = origReceiptCreate;
+    Receipt.find = origReceiptFind;
+    Receipt.updateMany = origReceiptUpdateMany;
+    Receipt.findById = origReceiptFindById;
+    DocumentReceipt.find = origDocReceiptFind;
+    DocumentReceipt.insertMany = origDocReceiptInsertMany;
+  });
+});
+
+describe('Optional User Creation Permissions & Validation', () => {
+  it('supports optional validated permissions in createMinistryAdmin, createDepartmentAdmin, and createEmployee', async () => {
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origMinistryFindById = Ministry.findById;
+    const origDeptFindById = Department.findById;
+    const origUserFindOne = User.findOne;
+    const origUserCreate = User.create;
+    const origUserFindById = User.findById;
+    const origUserAggregate = User.aggregate;
+
+    const createdPayloads = [];
+    Ministry.findById = async () => ({ _id: '650c1f1e1f1e1f1e1f1e2001', name: 'Ministry of Railways' });
+    Department.findById = async () => ({
+      _id: '650c1f1e1f1e1f1e1f1e1001',
+      name: 'Engineering',
+      code: 'ENG',
+      ministryId: '650c1f1e1f1e1f1e1f1e2001',
+    });
+    User.findOne = async () => null;
+    User.aggregate = async () => [];
+    User.create = async (doc) => {
+      createdPayloads.push(doc);
+      return { _id: '650c1f1e1f1e1f1e1f1e4099', ...doc };
+    };
+    User.findById = () => ({
+      populate: async () => ({
+        _id: '650c1f1e1f1e1f1e1f1e4099',
+        ...createdPayloads[createdPayloads.length - 1],
+      }),
+    });
+
+    // 1. createMinistryAdmin with optional permissions
+    await createMinistryAdmin(
+      {
+        body: {
+          name: 'Ministry Perm Admin',
+          email: 'min.perm@gov.in',
+          password: 'Password123!',
+          ministryId: '650c1f1e1f1e1f1e1f1e2001',
+          permissions: { canCreateFile: true, canApproveNoting: false },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[0].permissions, {
+      canCreateFile: true,
+      canApproveNoting: false,
+    });
+
+    // 2. createMinistryAdmin rejects unknown permission key with 400
+    await createMinistryAdmin(
+      {
+        body: {
+          name: 'Bad Ministry Admin',
+          email: 'bad.min@gov.in',
+          password: 'Password123!',
+          ministryId: '650c1f1e1f1e1f1e1f1e2001',
+          permissions: { canDoMagic: true },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Invalid permission keys'));
+    assert.ok(Array.isArray(responseData.validKeys));
+
+    // 3. createDepartmentAdmin with valid partial permissions & non-boolean rejection
+    await createDepartmentAdmin(
+      {
+        body: {
+          name: 'Dept Perm Admin',
+          email: 'dept.perm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: true, canDeletePermanent: false },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[1].permissions, {
+      canCreateFile: true,
+      canDeletePermanent: false,
+    });
+
+    await createDepartmentAdmin(
+      {
+        body: {
+          name: 'Bad Dept Admin',
+          email: 'bad.dept@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: 'yes' },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('must be a boolean'));
+
+    // 4. createEmployee with omitted permissions (optional) and valid permissions, plus array rejection
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp No Perms',
+          email: 'emp.noperm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(createdPayloads[2].permissions, undefined);
+
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp With Perms',
+          email: 'emp.perm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: { canCreateFile: true, canUploadDocuments: true },
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.deepStrictEqual(createdPayloads[3].permissions, {
+      canCreateFile: true,
+      canUploadDocuments: true,
+    });
+
+    await createEmployee(
+      {
+        body: {
+          name: 'Emp Bad Perms',
+          email: 'emp.badperm@gov.in',
+          password: 'Password123!',
+          departmentId: '650c1f1e1f1e1f1e1f1e1001',
+          permissions: ['canCreateFile'],
+        },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    // 5. superAdminUpdatePermissions rejects invalid keys cleanly via shared helper
+    await superAdminUpdatePermissions(
+      {
+        params: { userId: '650c1f1e1f1e1f1e1f1e4099' },
+        body: { unknownKey: true },
+        user: { role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Invalid permission keys'));
+
+    Ministry.findById = origMinistryFindById;
+    Department.findById = origDeptFindById;
+    User.findOne = origUserFindOne;
+    User.create = origUserCreate;
+    User.findById = origUserFindById;
+    User.aggregate = origUserAggregate;
+  });
+});
+
+describe('Document v2 Minimal Create, Stickies & Dedicated DocumentReceipt Attachments', () => {
+  it('creates File v2 with minimal fields, supports 6.6 stickies, and attaches/lists/detaches receiptNumbers with required remark', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentReceipt } = await import('../src/models/document.receipt.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentLog } = await import('../src/models/document.log.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const {
+      createDocument,
+      attachReceiptNumbersToFile,
+      getDocumentReceipts,
+      detachDocumentReceipt,
+    } = await import('../src/controllers/document.controller.js');
+    const { createSticky } = await import('../src/controllers/document.sticky.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origDeptFindById = Department.findById;
+    const origDeptFindOne = Department.findOne;
+    const origDocFindOne = Document.findOne;
+    const origDocCreate = Document.create;
+    const origDocFindById = Document.findById;
+    const origPermInsertMany = DocumentPermission.insertMany;
+    const origLogCreate = DocumentLog.create;
+    const origStickyCreate = DocumentSticky.create;
+    const origDocReceiptFind = DocumentReceipt.find;
+    const origDocReceiptInsertMany = DocumentReceipt.insertMany;
+    const origDocReceiptCount = DocumentReceipt.countDocuments;
+    const origDocReceiptFindOne = DocumentReceipt.findOne;
+    const origReceiptFind = Receipt.find;
+    const origReceiptUpdateMany = Receipt.updateMany;
+    const origReceiptFindById = Receipt.findById;
+
+    const deptId = '650c1f1e1f1e1f1e1f1e2001';
+    const userId = '650c1f1e1f1e1f1e1f1e1001';
+    let createdDoc = null;
+    let permInserted = null;
+    const logs = [];
+    const storedAttachments = [];
+    const matchedReceiptDoc = {
+      _id: '650c1f1e1f1e1f1e1f1e9001',
+      receiptNumber: 'MOR/ENG/2026/R-001',
+      attachedToFileId: null,
+      forwardedToUserId: null,
+      status: 'inbox',
+      save: async function () {
+        return this;
+      },
+    };
+
+    Department.findOne = () => ({
+      sort: () => ({
+        select: async () => ({ _id: deptId }),
+      }),
+    });
+    Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+    Document.findOne = async () => null;
+    Document.create = async (data) => {
+      createdDoc = {
+        _id: new mongoose.Types.ObjectId(),
+        ...data,
+      };
+      return createdDoc;
+    };
+    Document.findById = async () => createdDoc;
+    DocumentPermission.insertMany = async (docs) => {
+      permInserted = docs;
+      return docs;
+    };
+    DocumentLog.create = async (entry) => {
+      logs.push(entry);
+      return entry;
+    };
+    DocumentSticky.create = async (data) => ({
+      _id: new mongoose.Types.ObjectId(),
+      ...data,
+    });
+
+    // 1. Create File with minimal fields (super_admin without explicit departmentId)
+    await createDocument(
+      {
+        body: {
+          title: 'Track Electrification Phase 3',
+          subject: 'OHE Budget Approval',
+          mainCategory: 'Engineering',
+          subCategory: 'Electrification',
+          remark: 'Opened v2 file for testing',
+          previousReferences: ['MOR/ENG/2025/F-088'],
+          laterReferences: ['MOR/ENG/2026/F-099'],
+          language: 'English',
+        },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.title, 'Track Electrification Phase 3');
+    assert.strictEqual(responseData.data.openingRemarks, 'Opened v2 file for testing');
+    assert.strictEqual(responseData.data.mainCategory, 'Engineering');
+    assert.strictEqual(responseData.data.subCategory, 'Electrification');
+    assert.deepStrictEqual(responseData.data.previousReferences, ['MOR/ENG/2025/F-088']);
+    assert.deepStrictEqual(responseData.data.laterReferences, ['MOR/ENG/2026/F-099']);
+    assert.strictEqual(responseData.data.language, 'English');
+    assert.ok(responseData.data.fileNumber.startsWith('MOR/ENG/'));
+    assert.ok(Array.isArray(permInserted) && permInserted.length === 1);
+    assert.strictEqual(logs[0].action, 'File Created');
+
+    // 2. Add 6.6 sticky note to this File v2 document
+    await createSticky(
+      {
+        params: { id: createdDoc._id.toString() },
+        body: { color: 'green', note: 'Approved for next stage', pageNumber: 1 },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.color, 'green');
+    assert.strictEqual(responseData.data.documentId.toString(), createdDoc._id.toString());
+
+    // 3. Dedicated DocumentReceipt attachment requires receiptIds & remark
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptIds: ['650c1f1e1f1e1f1e1f1e9001'], remark: '   ' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Remark is required'));
+
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptNumbers: ['MOR/ENG/2026/R-001'], remark: 'Missing receiptIds' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('receiptId is required'));
+
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptIds: ['invalid-object-id'], remark: 'Test invalid id' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Invalid receiptId format'));
+
+    DocumentReceipt.find = (q) => {
+      if (q && q.receiptNumber && q.receiptNumber.$in) {
+        const matched = storedAttachments.filter(
+          (a) => a.status === 'attached' && q.receiptNumber.$in.includes(a.receiptNumber)
+        );
+        return matched;
+      }
+      const list = storedAttachments.filter(
+        (a) => !q.status || a.status === q.status
+      );
+      return {
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              populate: () => ({
+                populate: () => ({
+                  lean: async () => list,
+                }),
+              }),
+            }),
+          }),
+        }),
+      };
+    };
+    DocumentReceipt.insertMany = async (docs) => {
+      const inserted = docs.map((d) => ({
+        _id: new mongoose.Types.ObjectId(),
+        ...d,
+        save: async function () {
+          return this;
+        },
+      }));
+      storedAttachments.push(...inserted);
+      return inserted;
+    };
+    DocumentReceipt.countDocuments = async (q) =>
+      storedAttachments.filter((a) => !q.status || a.status === q.status).length;
+    DocumentReceipt.findOne = async (q) =>
+      storedAttachments.find(
+        (a) => a._id.toString() === q._id.toString() && a.status === q.status
+      ) || null;
+    Receipt.find = async () => [matchedReceiptDoc];
+    Receipt.updateMany = async (q, u) => {
+      Object.assign(matchedReceiptDoc, u.$set);
+      return { modifiedCount: 1 };
+    };
+    Receipt.findById = async () => matchedReceiptDoc;
+
+    // Attach existing receipt by receiptIds
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: {
+          receiptIds: [matchedReceiptDoc._id],
+          remark: 'Attached sanction receipt to TOC',
+          markedAs: 'FR',
+        },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(storedAttachments.length, 1);
+    assert.strictEqual(storedAttachments[0].receiptId, matchedReceiptDoc._id);
+    assert.strictEqual(storedAttachments[0].receiptNumber, 'MOR/ENG/2026/R-001');
+    assert.strictEqual(matchedReceiptDoc.status, 'attached');
+
+    // Duplicate active receiptId on same file returns 409
+    await attachReceiptNumbersToFile(
+      {
+        document: createdDoc,
+        body: { receiptIds: [matchedReceiptDoc._id], remark: 'Duplicate attempt' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 409);
+
+    // 4. List attached receipts
+    await getDocumentReceipts(
+      {
+        document: createdDoc,
+        query: { page: '1', pageSize: '10' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.length, 1);
+
+    // 5. Detach receipt number restores unlinked Receipt status
+    await detachDocumentReceipt(
+      {
+        document: createdDoc,
+        params: { attachmentId: storedAttachments[0]._id.toString() },
+        body: { remark: 'Removed superseded reference' },
+        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(storedAttachments[0].status, 'detached');
+    assert.strictEqual(matchedReceiptDoc.attachedToFileId, null);
+    assert.strictEqual(matchedReceiptDoc.status, 'inbox');
+
+    Department.findById = origDeptFindById;
+    Department.findOne = origDeptFindOne;
+    Document.findOne = origDocFindOne;
+    Document.create = origDocCreate;
+    Document.findById = origDocFindById;
+    DocumentPermission.insertMany = origPermInsertMany;
+    DocumentLog.create = origLogCreate;
+    DocumentSticky.create = origStickyCreate;
+    DocumentReceipt.find = origDocReceiptFind;
+    DocumentReceipt.insertMany = origDocReceiptInsertMany;
+    DocumentReceipt.countDocuments = origDocReceiptCount;
+    DocumentReceipt.findOne = origDocReceiptFindOne;
+    Receipt.find = origReceiptFind;
+    Receipt.updateMany = origReceiptUpdateMany;
+    Receipt.findById = origReceiptFindById;
+  });
+});
+
+describe('Documents & Collaboration: e-Office Scope Filter & Send Preview', () => {
+  it('supports scope=inbox|sent|created for employees, rejects scope=all, and returns Green Sticky + dropdowns in getDocumentSendPreview', async () => {
+    const { Document } = await import('../src/models/document.model.js');
+    const { DocumentForward } = await import('../src/models/document.forward.model.js');
+    const { DocumentPermission } = await import('../src/models/document.permission.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { searchAndListDocuments, getDocumentSendPreview } = await import(
+      '../src/controllers/document.controller.js'
+    );
+
+    const origAggregate = Document.aggregate;
+    const origFwdDistinct = DocumentForward.distinct;
+    const origPermDistinct = DocumentPermission.distinct;
+    const origStickyFindOne = DocumentSticky.findOne;
+
+    let capturedMatch = null;
+    Document.aggregate = async (pipeline) => {
+      capturedMatch = pipeline[0].$match;
+      return [{ totalCount: [{ total: 1 }], paginatedData: [{ _id: '1', title: 'Scoped File' }] }];
+    };
+    DocumentForward.distinct = async () => ['650c1f1e1f1e1f1e1f1e9991'];
+    DocumentPermission.distinct = async () => ['650c1f1e1f1e1f1e1f1e9992'];
+    DocumentSticky.findOne = () => ({
+      sort: () => ({
+        lean: async () => ({ _id: 's1', color: 'green', note: 'Current green note text' }),
+      }),
+    });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const empUser = {
+      id: '650c1f1e1f1e1f1e1f1e1001',
+      role: 'employee',
+      departmentId: '650c1f1e1f1e1f1e1f1e2001',
+    };
+
+    // 1. Invalid scope (including removed scope=all) returns 400
+    await searchAndListDocuments({ query: { scope: 'bad_scope' }, user: empUser }, mockRes, () => {});
+    assert.strictEqual(statusCode, 400);
+    await searchAndListDocuments({ query: { scope: 'all' }, user: empUser }, mockRes, () => {});
+    assert.strictEqual(statusCode, 400);
+
+    // 2. Employee with scope=inbox succeeds and excludes unforwarded created files (requires forward/received match)
+    statusCode = 200;
+    await searchAndListDocuments(
+      { query: { scope: 'inbox', nature: 'electronic' }, user: empUser },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(capturedMatch.nature, 'electronic');
+    assert.ok(Array.isArray(capturedMatch.$and));
+    assert.ok(
+      capturedMatch.$and.some(
+        (clause) =>
+          Array.isArray(clause.$or) &&
+          clause.$or.some((sub) => sub._id && Array.isArray(sub._id.$in) && !Object.prototype.hasOwnProperty.call(sub, 'currentHolderId')) &&
+          clause.$or.some((sub) => sub._id && Object.prototype.hasOwnProperty.call(sub, 'currentHolderId'))
+      )
+    );
+
+    // 3. Employee with scope=sent matches forwarded docs
+    await searchAndListDocuments({ query: { scope: 'sent' }, user: empUser }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.ok(
+      capturedMatch.$and.some(
+        (clause) => clause._id && Array.isArray(clause._id.$in) && clause._id.$in.length === 1
+      )
+    );
+
+    // 4. Employee with scope=created matches createdBy
+    await searchAndListDocuments({ query: { scope: 'created' }, user: empUser }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.ok(capturedMatch.$and.some((clause) => Object.prototype.hasOwnProperty.call(clause, 'createdBy')));
+
+    // 5. getDocumentSendPreview returns current green sticky + dropdown options
+    await getDocumentSendPreview(
+      {
+        document: {
+          _id: '650c1f1e1f1e1f1e1f1e5555',
+          fileNumber: 'MOR/CIVIL/2026/F-001',
+          compNo: '101',
+          title: 'Track File',
+          subject: 'Track Subject',
+          nature: 'electronic',
+          fileType: 'non_sfs',
+          departmentId: '650c1f1e1f1e1f1e1f1e2001',
+        },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.currentNote.note, 'Current green note text');
+    assert.ok(responseData.data.dropdownOptions.actions.length >= 5);
+    assert.ok(responseData.data.dropdownOptions.priorities.length >= 5);
+
+    Document.aggregate = origAggregate;
+    DocumentForward.distinct = origFwdDistinct;
+    DocumentPermission.distinct = origPermDistinct;
+    DocumentSticky.findOne = origStickyFindOne;
+  });
+});
+
+describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () => {
+  it('separates file & movement history out of Receipt and supports ReceiptFile + ReceiptMovement lifecycle', async () => {
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { ReceiptFile } = await import('../src/models/receipt.file.model.js');
+    const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { User } = await import('../src/models/user.model.js');
+    const { Notification } = await import('../src/models/notification.model.js');
+    const { createReceipt, forwardReceipt, listReceipts } = await import(
+      '../src/controllers/receipt.controller.js'
+    );
+
+    // 1. Verify Receipt schema no longer embeds file or single-hop forward fields
+    for (const removed of [
+      'fileName',
+      'fileUrl',
+      'originalName',
+      'mimeType',
+      'fileSize',
+      'pageNumber',
+      'forwardedToUserId',
+      'forwardedBy',
+      'forwardedAt',
+      'forwardRemarks',
+    ]) {
+      assert.strictEqual(Receipt.schema.paths[removed], undefined, `Receipt must not embed ${removed}`);
+    }
+    assert.ok(ReceiptFile.schema.paths.receiptId);
+    assert.ok(ReceiptFile.schema.paths.fileUrl);
+    assert.ok(ReceiptMovement.schema.paths.receiptId);
+    assert.ok(ReceiptMovement.schema.paths.fromUserId);
+    assert.ok(ReceiptMovement.schema.paths.toUserId);
+
+    const origDeptFindById = Department.findById;
+    const origReceiptFindOne = Receipt.findOne;
+    const origReceiptCreate = Receipt.create;
+    const origReceiptFindById = Receipt.findById;
+    const origReceiptCount = Receipt.countDocuments;
+    const origReceiptFind = Receipt.find;
+    const origReceiptFileCreate = ReceiptFile.create;
+    const origMovementCreate = ReceiptMovement.create;
+    const origMovementDistinct = ReceiptMovement.distinct;
+    const origUserFindById = User.findById;
+    const origNotifCreate = Notification.create;
+
+    const deptId = '650c1f1e1f1e1f1e1f1e2001';
+    const userId = '650c1f1e1f1e1f1e1f1e1001';
+    const targetUserId = '650c1f1e1f1e1f1e1f1e1002';
+
+    let storedReceipt = null;
+    let storedReceiptFile = null;
+    const storedMovements = [];
+
+    Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+    Receipt.findOne = async () => null;
+    Receipt.create = async (d) => {
+      storedReceipt = {
+        ...d,
+        save: async function () {
+          return this;
+        },
+        toObject: function () {
+          return { ...this };
+        },
+      };
+      return storedReceipt;
+    };
+    Receipt.findById = async () => storedReceipt;
+    ReceiptFile.create = async (d) => {
+      storedReceiptFile = { _id: '650c1f1e1f1e1f1e1f1e7771', ...d };
+      return storedReceiptFile;
+    };
+    ReceiptMovement.create = async (d) => {
+      const m = { _id: '650c1f1e1f1e1f1e1f1e8881', ...d };
+      storedMovements.push(m);
+      return m;
+    };
+    ReceiptMovement.distinct = async () => [storedReceipt._id];
+    User.findById = async () => ({ _id: targetUserId, name: 'Target Officer', employeeId: 'MOR/ENG/009' });
+    Notification.create = async () => ({});
+    Receipt.countDocuments = async () => 1;
+    Receipt.find = () => ({
+      populate: () => ({
+        populate: () => ({
+          populate: () => ({
+            populate: () => ({
+              populate: () => ({
+                populate: () => ({
+                  sort: () => ({
+                    skip: () => ({
+                      limit: () => ({
+                        lean: async () => [storedReceipt],
+                      }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    // 2. createReceipt with req.file creates ReceiptFile separately
+    await createReceipt(
+      {
+        body: { subject: 'Modular Receipt Test', departmentId: deptId, pageNumber: 3 },
+        file: {
+          path: '',
+          filename: 'doc.pdf',
+          originalname: 'doc.pdf',
+          mimetype: 'application/pdf',
+          size: 1024,
+        },
+        user: { id: userId, role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(responseData.data.file.pageNumber, 3);
+    assert.strictEqual(storedReceiptFile.receiptId, storedReceipt._id);
+
+    // 3. forwardReceipt records ReceiptMovement and updates currentHolderId
+    await forwardReceipt(
+      {
+        params: { id: storedReceipt._id.toString() },
+        body: { targetUserId, remarks: 'For review' },
+        user: { id: userId, name: 'Admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(storedMovements.length, 1);
+    assert.strictEqual(storedMovements[0].toUserId, targetUserId);
+    assert.strictEqual(storedReceipt.currentHolderId, targetUserId);
+
+    // 4. listReceipts scope=sent queries ReceiptMovement.distinct and scope=created filters by createdBy
+    await listReceipts(
+      {
+        query: { scope: 'sent' },
+        user: { id: userId, role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.length, 1);
+
+    await listReceipts(
+      {
+        query: { scope: 'created' },
+        user: { id: userId, role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+
+    await listReceipts(
+      {
+        query: { scope: 'all' },
+        user: { id: userId, role: 'super_admin' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    Department.findById = origDeptFindById;
+    Receipt.findOne = origReceiptFindOne;
+    Receipt.create = origReceiptCreate;
+    Receipt.findById = origReceiptFindById;
+    Receipt.countDocuments = origReceiptCount;
+    Receipt.find = origReceiptFind;
+    ReceiptFile.create = origReceiptFileCreate;
+    ReceiptMovement.create = origMovementCreate;
+    ReceiptMovement.distinct = origMovementDistinct;
+    User.findById = origUserFindById;
+    Notification.create = origNotifCreate;
+  });
+
+  it('supports multi-user CC, notifyThrough, dueDate, action, priority, and CC inbox/scope filtering on forwardReceipt', async () => {
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
+    const { User } = await import('../src/models/user.model.js');
+    const { Notification } = await import('../src/models/notification.model.js');
+    const { forwardReceipt, listReceipts } = await import('../src/controllers/receipt.controller.js');
+
+    const origReceiptFindById = Receipt.findById;
+    const origReceiptCount = Receipt.countDocuments;
+    const origReceiptFind = Receipt.find;
+    const origMovementCreate = ReceiptMovement.create;
+    const origMovementDistinct = ReceiptMovement.distinct;
+    const origUserFindById = User.findById;
+    const origUserFind = User.find;
+    const origNotifCreate = Notification.create;
+
+    const senderId = '650c1f1e1f1e1f1e1f1e1001';
+    const mainUserId = '650c1f1e1f1e1f1e1f1e1002';
+    const ccUser1 = '650c1f1e1f1e1f1e1f1e1003';
+    const ccUser2 = '650c1f1e1f1e1f1e1f1e1004';
+    const receiptId = '650c1f1e1f1e1f1e1f1e9991';
+
+    const mockReceipt = {
+      _id: receiptId,
+      receiptNumber: 'REC/ENG/2026/0099',
+      subject: 'Chairman & Deputy Dir Review',
+      status: 'inbox',
+      currentHolderId: senderId,
+      save: async function () {
+        return this;
+      },
+      toObject: function () {
+        return { ...this };
+      },
+    };
+    const movements = [];
+    const notifications = [];
+
+    Receipt.findById = async () => mockReceipt;
+    User.findById = async (id) => ({ _id: id, name: 'Main Officer', employeeId: 'MOR/ENG/002' });
+    User.find = async (q) => {
+      const ids = q._id?.$in || [];
+      return ids
+        .filter((id) => id === ccUser1 || id === ccUser2)
+        .map((id) => ({ _id: id, name: `CC-${id.slice(-4)}`, employeeId: `MOR/CC/${id.slice(-4)}` }));
+    };
+    ReceiptMovement.create = async (d) => {
+      movements.push(d);
+      return { _id: '650c1f1e1f1e1f1e1f1e8889', ...d };
+    };
+    ReceiptMovement.distinct = async () => [receiptId];
+    Notification.create = async (n) => {
+      notifications.push(n);
+      return n;
+    };
+    Receipt.countDocuments = async () => 1;
+    Receipt.find = () => ({
+      populate: () => ({
+        populate: () => ({
+          populate: () => ({
+            populate: () => ({
+              populate: () => ({
+                populate: () => ({
+                  sort: () => ({
+                    skip: () => ({
+                      limit: () => ({
+                        lean: async () => [{ ...mockReceipt }],
+                      }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    // 1. Invalid CC id returns 400
+    await forwardReceipt(
+      {
+        params: { id: receiptId },
+        body: { targetUserId: mainUserId, cc: ['invalid-id'] },
+        user: { id: senderId, name: 'Sender' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+
+    // 2. Non-existent CC user returns 404
+    await forwardReceipt(
+      {
+        params: { id: receiptId },
+        body: { targetUserId: mainUserId, cc: ['650c1f1e1f1e1f1e1f1e9999'] },
+        user: { id: senderId, name: 'Sender' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 404);
+
+    // 3. Valid multi-user CC forward (excludes main targetUserId if repeated in cc)
+    await forwardReceipt(
+      {
+        params: { id: receiptId },
+        body: {
+          targetUserId: mainUserId,
+          cc: [ccUser1, ccUser2, mainUserId],
+          notifyThrough: { email: true, sms: true },
+          remarks: 'test',
+          dueDate: '2026-08-16',
+          action: 'Call for meeting',
+          priority: 'Immediate',
+        },
+        user: { id: senderId, name: 'Aditi Sinha' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(movements.length, 1);
+    assert.deepStrictEqual(movements[0].ccUsers, [ccUser1, ccUser2]);
+    assert.deepStrictEqual(movements[0].notifyThrough, { email: true, sms: true });
+    assert.strictEqual(movements[0].action, 'Call for meeting');
+    assert.strictEqual(movements[0].priority, 'immediate');
+    assert.strictEqual(mockReceipt.currentHolderId, mainUserId);
+    // 1 primary notification + 2 CC notifications
+    assert.strictEqual(notifications.length, 3);
+    assert.ok(notifications[1].title.startsWith('CC Receipt Forwarded:'));
+
+    // 4. CC recipient sees live receipt in inbox/cc with isCcCopy: true
+    await listReceipts(
+      {
+        query: { scope: 'inbox' },
+        user: { id: ccUser1, role: 'employee' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data[0].isCcCopy, true);
+    assert.strictEqual(responseData.data[0].receiptRole, 'cc');
+
+    Receipt.findById = origReceiptFindById;
+    Receipt.countDocuments = origReceiptCount;
+    Receipt.find = origReceiptFind;
+    ReceiptMovement.create = origMovementCreate;
+    ReceiptMovement.distinct = origMovementDistinct;
+    User.findById = origUserFindById;
+    User.find = origUserFind;
+    Notification.create = origNotifCreate;
+  });
+
+  it('lists all receipts scoped by role in listAdminReceipts (super_admin, ministry_admin, department_admin) and blocks employee', async () => {
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { Department } = await import('../src/models/department.model.js');
+    const { listAdminReceipts } = await import('../src/controllers/receipt.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) { statusCode = c; return this; },
+      json(d) { responseData = d; return this; },
+    };
+
+    const origCount = Receipt.countDocuments;
+    const origFind = Receipt.find;
+    const origDeptFind = Department.find;
+
+    let capturedFilter = null;
+    Receipt.countDocuments = async (f) => { capturedFilter = f; return 1; };
+    Receipt.find = () => {
+      const chain = {
+        populate: () => chain,
+        sort: () => chain,
+        skip: () => chain,
+        limit: () => chain,
+        lean: async () => [{ _id: 'r1', receiptNumber: 'MOR/ENG/2026/R-001', status: 'inbox' }],
+      };
+      return chain;
+    };
+
+    const mId = new mongoose.Types.ObjectId();
+    const dId = new mongoose.Types.ObjectId();
+    const uId = new mongoose.Types.ObjectId();
+
+    Department.find = () => ({ distinct: async () => [dId] });
+
+    // 1. Employee blocked with 403
+    await listAdminReceipts({ query: {}, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 403);
+
+    // 2. Super Admin sees all (or optional ministryId / departmentId)
+    await listAdminReceipts({ query: { ministryId: mId.toString(), status: 'inbox' }, user: { id: uId, role: 'super_admin' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(capturedFilter.ministryId, mId.toString());
+    assert.strictEqual(capturedFilter.status, 'inbox');
+
+    // 3. Ministry Admin scoped to user.ministryId + its departments
+    await listAdminReceipts({ query: {}, user: { id: uId, role: 'ministry_admin', ministryId: mId } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.ok(Array.isArray(capturedFilter.$or));
+    assert.strictEqual(capturedFilter.$or[0].ministryId.toString(), mId.toString());
+
+    // 4. Department Admin scoped to user.departmentId
+    await listAdminReceipts({ query: {}, user: { id: uId, role: 'department_admin', departmentId: dId } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.ok(Array.isArray(capturedFilter.$or));
+    assert.strictEqual(capturedFilter.$or[0].departmentId.toString(), dId.toString());
+
+    Receipt.countDocuments = origCount;
+    Receipt.find = origFind;
+    Department.find = origDeptFind;
+  });
+});
+
+describe('Documents & Collaboration: eFile Parity Fixes', () => {
+  it('notifies intimateTo on forwardDocument, logs string details in addSticky, and searches available receipts', async () => {
+    const { DocumentReceipt } = await import('../src/models/document.receipt.model.js');
+    const { DocumentSticky } = await import('../src/models/document.sticky.model.js');
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const {
+      forwardDocument,
+      addSticky,
+      getAvailableReceiptsForDocument,
+    } = await import('../src/controllers/document.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) { statusCode = c; return this; },
+      json(d) { responseData = d; return this; },
+    };
+
+    const docId = new mongoose.Types.ObjectId();
+    const deptId = new mongoose.Types.ObjectId();
+    const senderId = new mongoose.Types.ObjectId();
+    const targetUserId = new mongoose.Types.ObjectId();
+    const intimateId = new mongoose.Types.ObjectId();
+
+    const origDocFindByIdAndUpdate = Document.findByIdAndUpdate;
+    const origUserFindById = User.findById;
+    const origDeptFindById = Department.findById;
+    const origFwdFindOne = DocumentForward.findOne;
+    const origFwdCreate = DocumentForward.create;
+    const origFwdFindById = DocumentForward.findById;
+    const origNotifCreate = Notification.create;
+    const origLogCreate = DocumentLog.create;
+    const origStickyUpdateMany = DocumentSticky.updateMany;
+    const origStickyCreate = DocumentSticky.create;
+    const origStickyFind = DocumentSticky.find;
+    const origDocReceiptFind = DocumentReceipt.find;
+    const origReceiptCount = Receipt.countDocuments;
+    const origReceiptFind = Receipt.find;
+
+    const notifications = [];
+    const logs = [];
+    let capturedReceiptFilter = null;
+
+    Document.findByIdAndUpdate = async () => ({});
+    User.findById = () => ({
+      populate: async () => ({ _id: targetUserId, name: 'Target Officer', employeeId: 'EMP-10', departmentId: { _id: deptId, name: 'Finance', code: 'FIN' } }),
+    });
+    Department.findById = async () => ({ _id: deptId, name: 'Finance', code: 'FIN' });
+    DocumentForward.findOne = async () => null;
+    DocumentForward.create = async (d) => ({ _id: new mongoose.Types.ObjectId(), ...d });
+    DocumentForward.findById = () => ({ populate: () => ({ populate: () => ({ populate: async () => null }) }) });
+    Notification.create = async (n) => { notifications.push(n); return n; };
+    DocumentLog.create = async (l) => { logs.push(l); return l; };
+    DocumentSticky.updateMany = async () => ({ modifiedCount: 0 });
+    DocumentSticky.create = async (s) => ({ _id: new mongoose.Types.ObjectId(), ...s });
+    DocumentSticky.find = () => ({ sort: async () => [] });
+    DocumentReceipt.find = () => ({ distinct: async () => ['MOR/FIN/2026/R-001'] });
+    Receipt.countDocuments = async (f) => { capturedReceiptFilter = f; return 1; };
+    Receipt.find = () => ({
+      select: () => ({
+        sort: () => ({
+          skip: () => ({
+            limit: () => ({
+              lean: async () => [{ _id: new mongoose.Types.ObjectId(), receiptNumber: 'MOR/FIN/2026/R-002' }],
+            }),
+          }),
+        }),
+      }),
+    });
+
+    const mockDoc = { _id: docId, fileNumber: 'MOR/FIN/2026/F-001', title: 'Sanction File', departmentId: deptId };
+
+    // 1. forwardDocument notifies both targetUserId and intimateTo (deduped)
+    await forwardDocument(
+      {
+        document: mockDoc,
+        body: {
+          targetUserId: targetUserId.toString(),
+          intimateTo: [targetUserId.toString(), intimateId.toString()],
+          remarks: 'For approval',
+        },
+        user: { id: senderId, name: 'Sender', role: 'employee' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(notifications.length, 2);
+    assert.strictEqual(notifications[0].targetUser.toString(), targetUserId.toString());
+    assert.strictEqual(notifications[1].targetUser.toString(), intimateId.toString());
+
+    // 2. addSticky records string details + fileNumber
+    await addSticky(
+      {
+        document: mockDoc,
+        body: { note: 'Green noting', color: 'green', pageNumber: 1 },
+        user: { id: senderId, name: 'Sender' },
+        headers: {},
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 201);
+    assert.strictEqual(typeof logs[1].details, 'string');
+    assert.strictEqual(logs[1].fileNumber, 'MOR/FIN/2026/F-001');
+
+    // 3. getAvailableReceiptsForDocument excludes already-attached receiptNumbers and applies filters
+    await getAvailableReceiptsForDocument(
+      {
+        document: mockDoc,
+        query: { year: '2026', nature: 'electronic', search: 'R-002', page: '1', pageSize: '10' },
+        user: { id: senderId, role: 'employee' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.deepStrictEqual(capturedReceiptFilter.receiptNumber, { $nin: ['MOR/FIN/2026/R-001'] });
+    assert.strictEqual(capturedReceiptFilter.nature, 'electronic');
+    assert.strictEqual(responseData.data.length, 1);
+
+    Document.findByIdAndUpdate = origDocFindByIdAndUpdate;
+    User.findById = origUserFindById;
+    Department.findById = origDeptFindById;
+    DocumentForward.findOne = origFwdFindOne;
+    DocumentForward.create = origFwdCreate;
+    DocumentForward.findById = origFwdFindById;
+    Notification.create = origNotifCreate;
+    DocumentLog.create = origLogCreate;
+    DocumentSticky.updateMany = origStickyUpdateMany;
+    DocumentSticky.create = origStickyCreate;
+    DocumentSticky.find = origStickyFind;
+    DocumentReceipt.find = origDocReceiptFind;
+    Receipt.countDocuments = origReceiptCount;
+    Receipt.find = origReceiptFind;
   });
 });

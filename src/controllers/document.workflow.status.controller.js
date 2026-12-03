@@ -1,206 +1,283 @@
 import mongoose from 'mongoose';
-import { DocumentWorkflowStatus, VALID_STATUSES } from '../models/document.workflow.status.model.js';
 import { Document } from '../models/document.model.js';
-import { Department } from '../models/department.model.js';
 import { DocumentForward } from '../models/document.forward.model.js';
-import { DocumentPermission } from '../models/document.permission.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
 
+export const VALID_WORKFLOW_STATUSES = ['draft', 'sent', 'resend', 'receive', 'recalled'];
+
+const USER_PROJECT = { _id: 1, name: 1, employeeId: 1, designation: 1, email: 1 };
+const DEPT_PROJECT = { _id: 1, name: 1, code: 1 };
+const DOC_PROJECT = {
+  _id: 1,
+  title: 1,
+  fileNumber: 1,
+  status: 1,
+  departmentId: 1,
+  accessControl: 1,
+  currentHolderId: 1,
+  isDeletedForOriginDept: 1,
+};
+
+const toObjectId = (val) =>
+  val && isValidObjectId(val.toString()) ? new mongoose.Types.ObjectId(val.toString()) : null;
+
+const normalizeForwardStatus = (raw) => {
+  const s = String(raw || '').trim().toLowerCase();
+  return s === 'received' ? 'receive' : s;
+};
+
+const lookupSingle = (from, localField, as, project) => [
+  {
+    $lookup: {
+      from,
+      localField,
+      foreignField: '_id',
+      as,
+      pipeline: [{ $project: project }],
+    },
+  },
+  { $unwind: { path: `$${as}`, preserveNullAndEmptyArrays: true } },
+];
+
+const COMPUTED_STATUS_FIELDS = {
+  statusUpdateTime: {
+    $ifNull: [
+      '$receivedTime',
+      {
+        $ifNull: [
+          '$recalledAt',
+          {
+            $ifNull: [
+              '$lastResentAt',
+              { $ifNull: ['$sentAt', { $ifNull: ['$forwardedAt', '$createdAt'] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  effectiveRemarks: {
+    $switch: {
+      branches: [
+        {
+          case: { $eq: ['$status', 'receive'] },
+          then: {
+            $cond: [
+              { $ne: [{ $ifNull: ['$receiveRemarks', ''] }, ''] },
+              '$receiveRemarks',
+              { $ifNull: ['$remarks', ''] },
+            ],
+          },
+        },
+        {
+          case: { $eq: ['$status', 'recalled'] },
+          then: {
+            $cond: [
+              { $ne: [{ $ifNull: ['$recallReason', ''] }, ''] },
+              '$recallReason',
+              { $ifNull: ['$remarks', ''] },
+            ],
+          },
+        },
+        {
+          case: { $eq: ['$status', 'resend'] },
+          then: {
+            $cond: [
+              { $ne: [{ $ifNull: ['$resendRemarks', ''] }, ''] },
+              '$resendRemarks',
+              { $ifNull: ['$remarks', ''] },
+            ],
+          },
+        },
+      ],
+      default: { $ifNull: ['$remarks', ''] },
+    },
+  },
+};
+
+const buildForwardEntityLookupStages = () => [
+  ...lookupSingle('departments', 'fromDepartmentId', 'fromDepartmentId', DEPT_PROJECT),
+  ...lookupSingle('departments', 'targetDepartmentId', 'targetDepartmentId', DEPT_PROJECT),
+  ...lookupSingle('users', 'forwardedBy', 'forwardedBy', USER_PROJECT),
+  ...lookupSingle('users', 'targetUserId', 'targetUserId', USER_PROJECT),
+  ...lookupSingle('users', 'receivedBy', 'receivedBy', USER_PROJECT),
+  ...lookupSingle('users', 'recalledBy', 'recalledBy', USER_PROJECT),
+];
+
+const formatForwardWorkflowItem = (fwd, isCurrentOverride = undefined) => {
+  const status = fwd.status || 'sent';
+  const employee = fwd.receivedBy || fwd.recalledBy || fwd.forwardedBy || fwd.targetUserId || null;
+  const dept = fwd.targetDepartmentId || fwd.fromDepartmentId || null;
+  const statusUpdateTime =
+    fwd.statusUpdateTime ||
+    fwd.receivedTime ||
+    fwd.recalledAt ||
+    fwd.lastResentAt ||
+    fwd.sentAt ||
+    fwd.forwardedAt ||
+    fwd.updatedAt ||
+    fwd.createdAt ||
+    null;
+
+  const remarks =
+    fwd.effectiveRemarks !== undefined
+      ? fwd.effectiveRemarks
+      : status === 'receive'
+        ? fwd.receiveRemarks || fwd.remarks || ''
+        : status === 'recalled'
+          ? fwd.recallReason || fwd.remarks || ''
+          : status === 'resend'
+            ? fwd.resendRemarks || fwd.remarks || ''
+            : fwd.remarks || '';
+
+  return {
+    _id: fwd._id,
+    documentId: fwd.documentId || fwd._doc || null,
+    employeeId: employee,
+    departmentId: dept,
+    fromDepartmentId: fwd.fromDepartmentId || null,
+    targetDepartmentId: fwd.targetDepartmentId || null,
+    forwardedBy: fwd.forwardedBy || null,
+    targetUserId: fwd.targetUserId || null,
+    receivedBy: fwd.receivedBy || null,
+    recalledBy: fwd.recalledBy || null,
+    status,
+    action: fwd.action || '',
+    priority: fwd.priority || 'routine',
+    remarks,
+    statusUpdateTime,
+    isCurrent: isCurrentOverride !== undefined ? isCurrentOverride : Boolean(fwd.isCurrent),
+    isPhysicalFileReceived: Boolean(fwd.isPhysicalFileReceived),
+    physicalFileReceivedTime: fwd.physicalFileReceivedTime || null,
+    forwardedAt: fwd.forwardedAt || null,
+    sentAt: fwd.sentAt || null,
+    lastResentAt: fwd.lastResentAt || null,
+    receivedTime: fwd.receivedTime || null,
+    recalledAt: fwd.recalledAt || null,
+  };
+};
+
 /**
- * Verify whether a user has permission to access a document
+ * Evaluate document view access synchronously using fields gathered in a single Document aggregation.
  */
-export const verifyUserDocumentAccess = async (user, document) => {
-  if (!user || !document) return false;
+const hasDocumentAccessFromAgg = (user, docAgg) => {
+  if (!user || !docAgg) return false;
+  if (user.role === 'super_admin') return true;
 
-  // 1. Super Admin has unrestricted access to all files
-  if (user.role === 'super_admin') {
-    return true;
-  }
-
-  // 2. Ministry Admin has access to all documents in their ministry
   if (user.role === 'ministry_admin' && user.ministryId) {
-    const dept = await Department.findById(document.departmentId);
-    if (dept && dept.ministryId?.toString() === user.ministryId.toString()) {
-      return true;
-    }
-    return false;
+    return docAgg._originDept?.ministryId?.toString() === user.ministryId.toString();
   }
 
   const userIdStr = (user.id || user._id)?.toString();
   const userDeptStr = user.departmentId ? user.departmentId.toString() : null;
 
-  // 3. Originating department check
-  const isOriginDept = userDeptStr && document.departmentId?.toString() === userDeptStr;
-  if (isOriginDept && !document.isDeletedForOriginDept) {
-    if (user.role === 'department_admin') {
-      return true;
-    }
-    const docAccess = document.accessControl || document.targetAudience;
-    if (['general', 'all_employees', 'department_only'].includes(docAccess)) {
-      return true;
-    }
-    if (docAccess === 'restricted' && user.isAuthorizedOfficer) {
-      return true;
-    }
+  if (userDeptStr && docAgg.departmentId?.toString() === userDeptStr && !docAgg.isDeletedForOriginDept) {
+    if (user.role === 'department_admin') return true;
+    const docAccess = docAgg.accessControl || docAgg.targetAudience;
+    if (['general', 'all_employees', 'department_only'].includes(docAccess)) return true;
+    if (docAccess === 'restricted' && user.isAuthorizedOfficer) return true;
   }
 
-  // 3.5. Direct user forward check (requires file to be received)
-  if (userIdStr) {
-    const userForwardRecord = await DocumentForward.findOne({
-      documentId: document._id,
-      targetUserId: userIdStr,
-      status: 'receive',
-      isDeletedForDept: false,
-    });
-    if (userForwardRecord) {
-      return true;
-    }
+  const forwards = Array.isArray(docAgg._accessForwards) ? docAgg._accessForwards : docAgg.forwards || [];
+
+  if (
+    userIdStr &&
+    forwards.some(
+      (f) => f.targetUserId?.toString() === userIdStr && f.status === 'receive' && !f.isDeletedForDept
+    )
+  ) {
+    return true;
   }
 
-  // 4. Forwarded department check (requires file to be received)
   if (userDeptStr) {
-    const forwardedRecord = await DocumentForward.findOne({
-      documentId: document._id,
-      targetDepartmentId: userDeptStr,
-      status: 'receive',
-      isDeletedForDept: false,
-    });
-    if (forwardedRecord) {
-      if (user.role === 'department_admin') {
-        return true;
-      }
-      const fwdAccess = forwardedRecord.accessControl || forwardedRecord.targetAudience;
-      if (['general', 'all_employees'].includes(fwdAccess)) {
-        return true;
-      }
-      if (fwdAccess === 'restricted' && user.isAuthorizedOfficer) {
-        return true;
-      }
+    const deptForward = forwards.find(
+      (f) => f.targetDepartmentId?.toString() === userDeptStr && f.status === 'receive' && !f.isDeletedForDept
+    );
+    if (deptForward) {
+      if (user.role === 'department_admin') return true;
+      const fwdAccess = deptForward.accessControl;
+      if (['general', 'all_employees'].includes(fwdAccess)) return true;
+      if (fwdAccess === 'restricted' && user.isAuthorizedOfficer) return true;
     }
   }
 
-  // 5. Granular user permission check
-  if (userIdStr) {
-    const granularPerm = await DocumentPermission.findOne({
-      documentId: document._id,
-      userId: userIdStr,
-    });
-    if (granularPerm) {
-      return true;
-    }
+  if (userIdStr && Array.isArray(docAgg._userPerms) && docAgg._userPerms.length > 0) {
+    return true;
   }
 
   return false;
 };
 
 /**
- * 1. Create / Record Document Status
- * Route: POST /api/document-statuses
- * Rule: Employee can ONLY record status for documents they have permission to access.
+ * Build single-roundtrip Document aggregation pipeline to verify existence, access, and optionally load populated timeline.
  */
-export const createDocumentWorkflowStatus = async (req, res, next) => {
-  try {
-    const {
-      documentId,
-      status,
-      remarks,
-      isPhysicalFileReceived,
-      isphysicalfilereceived,
-      physicalFileReceivedTime,
-      physicalfilereceivedtime,
-    } = req.body;
+const buildDocumentAccessAndTimelinePipeline = (documentId, user, includeTimeline = false) => {
+  const docObjId = toObjectId(documentId);
+  const userObjId = toObjectId(user?.id || user?._id);
+  const pipeline = [
+    { $match: { _id: docObjId } },
+    { $project: DOC_PROJECT },
+  ];
 
-    if (!documentId || !status) {
-      return res.status(400).json({
-        success: false,
-        message: 'documentId and status are required',
-      });
-    }
-
-    if (!isValidObjectId(documentId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid document ID format',
-      });
-    }
-
-    // Normalize status and support common synonyms
-    let normalizedStatus = status.toString().toLowerCase().trim();
-    if (normalizedStatus === 'approved') normalizedStatus = 'approve';
-    if (normalizedStatus === 'received') normalizedStatus = 'receive';
-
-    if (!VALID_STATUSES.includes(normalizedStatus)) {
-      return res.status(400).json({
-        success: false,
-        message: `Invalid status '${status}'. Must be one of: ${VALID_STATUSES.join(', ')}`,
-      });
-    }
-
-    // Determine physical file receipt and timestamp
-    const rawPhysical = isPhysicalFileReceived !== undefined ? isPhysicalFileReceived : isphysicalfilereceived;
-    const isPhysicalReceived = rawPhysical !== undefined ? (rawPhysical === true || rawPhysical === 'true') : false;
-
-    let receivedTime = null;
-    const rawTime = physicalFileReceivedTime || physicalfilereceivedtime;
-    if (isPhysicalReceived) {
-      receivedTime = rawTime ? new Date(rawTime) : new Date();
-    }
-
-    // Find Document
-    const document = await Document.findById(documentId);
-    if (!document) {
-      return res.status(404).json({
-        success: false,
-        message: 'Document not found',
-      });
-    }
-
-    // Enforce permission: employee must have access to the document
-    const hasAccess = await verifyUserDocumentAccess(req.user, document);
-    if (!hasAccess) {
-      return res.status(403).json({
-        success: false,
-        message: `Forbidden: You do not have permission to access document '${documentId}'`,
-      });
-    }
-
-    // Mark previous statuses for this document as not current
-    await DocumentWorkflowStatus.updateMany(
-      { documentId: document._id, isCurrent: true },
-      { $set: { isCurrent: false } }
-    );
-
-    // Create new workflow status entry
-    const newStatus = await DocumentWorkflowStatus.create({
-      documentId: document._id,
-      employeeId: req.user.id || req.user._id,
-      status: normalizedStatus,
-      statusUpdateTime: new Date(),
-      remarks: remarks ? remarks.toString().trim() : '',
-      isCurrent: true,
-      isPhysicalFileReceived: isPhysicalReceived,
-      physicalFileReceivedTime: receivedTime,
-      departmentId: req.user.departmentId || document.departmentId,
-    });
-
-    const populated = await DocumentWorkflowStatus.findById(newStatus._id)
-      .populate('documentId', 'title fileNumber status departmentId')
-      .populate('employeeId', 'name employeeId designation email departmentId')
-      .populate('departmentId', 'name code');
-
-    res.status(201).json({
-      success: true,
-      message: `Document status updated to '${normalizedStatus}' successfully`,
-      data: populated,
-    });
-  } catch (error) {
-    next(error);
+  if (user?.role === 'ministry_admin') {
+    pipeline.push(...lookupSingle('departments', 'departmentId', '_originDept', { ministryId: 1 }));
   }
+
+  if (user?.role === 'employee' && userObjId) {
+    pipeline.push({
+      $lookup: {
+        from: 'documentpermissions',
+        let: { docId: '$_id' },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $and: [{ $eq: ['$documentId', '$$docId'] }, { $eq: ['$userId', userObjId] }],
+              },
+            },
+          },
+          { $limit: 1 },
+          { $project: { _id: 1 } },
+        ],
+        as: '_userPerms',
+      },
+    });
+  }
+
+  const forwardSubPipeline = includeTimeline
+    ? [
+        { $addFields: COMPUTED_STATUS_FIELDS },
+        { $sort: { statusUpdateTime: -1, createdAt: -1 } },
+        ...buildForwardEntityLookupStages(),
+      ]
+    : [
+        { $match: { status: 'receive' } },
+        { $project: { targetUserId: 1, targetDepartmentId: 1, status: 1, accessControl: 1, isDeletedForDept: 1 } },
+      ];
+
+  pipeline.push({
+    $lookup: {
+      from: 'documentforwards',
+      let: { docId: '$_id' },
+      pipeline: [
+        {
+          $match: {
+            $expr: { $eq: ['$documentId', '$$docId'] },
+            isDeletedForDept: false,
+          },
+        },
+        ...forwardSubPipeline,
+      ],
+      as: includeTimeline ? 'forwards' : '_accessForwards',
+    },
+  });
+
+  return pipeline;
 };
 
 /**
- * 2. List Document Workflow Statuses
+ * 1. List Document Workflow Statuses (backed by DocumentForward via single aggregation pipeline)
  * Route: GET /api/document-statuses
  */
 export const listDocumentWorkflowStatuses = async (req, res, next) => {
@@ -217,116 +294,191 @@ export const listDocumentWorkflowStatuses = async (req, res, next) => {
       dateTo,
     } = req.query;
 
-    const query = {};
-
-    const rawPhysicalFilter = isPhysicalFileReceived !== undefined ? isPhysicalFileReceived : isphysicalfilereceived;
-    if (rawPhysicalFilter !== undefined) {
-      query.isPhysicalFileReceived = rawPhysicalFilter === 'true' || rawPhysicalFilter === true;
+    if (documentId && !isValidObjectId(documentId)) {
+      return res.status(400).json({ success: false, message: 'Invalid document ID format' });
     }
 
-    // Filter by specific document
+    const baseMatch = { isDeletedForDept: false };
     if (documentId) {
-      if (!isValidObjectId(documentId)) {
-        return res.status(400).json({ success: false, message: 'Invalid document ID format' });
+      baseMatch.documentId = toObjectId(documentId);
+    }
+
+    const pipeline = [
+      { $match: baseMatch },
+      ...lookupSingle('documents', 'documentId', '_doc', DOC_PROJECT),
+    ];
+
+    // Enforce user role scoping inside pipeline when listing across documents
+    if (!documentId) {
+      if (req.user.role === 'ministry_admin' && req.user.ministryId) {
+        pipeline.push(...lookupSingle('departments', '_doc.departmentId', '_originDept', { ministryId: 1 }));
+        pipeline.push({ $match: { '_originDept.ministryId': toObjectId(req.user.ministryId) } });
+      } else if (req.user.role === 'department_admin' && req.user.departmentId) {
+        const deptObjId = toObjectId(req.user.departmentId);
+        pipeline.push({
+          $match: {
+            $or: [
+              { targetDepartmentId: deptObjId },
+              { fromDepartmentId: deptObjId },
+              { '_doc.departmentId': deptObjId, '_doc.isDeletedForOriginDept': { $ne: true } },
+            ],
+          },
+        });
+      } else if (req.user.role === 'employee') {
+        const userObjId = toObjectId(req.user.id || req.user._id);
+        const deptObjId = toObjectId(req.user.departmentId);
+        const allowedOriginAccess = req.user.isAuthorizedOfficer
+          ? ['general', 'all_employees', 'department_only', 'restricted']
+          : ['general', 'all_employees', 'department_only'];
+        const allowedFwdAccess = req.user.isAuthorizedOfficer
+          ? ['general', 'all_employees', 'restricted']
+          : ['general', 'all_employees'];
+
+        pipeline.push({
+          $lookup: {
+            from: 'documentpermissions',
+            let: { docId: '$documentId' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [{ $eq: ['$documentId', '$$docId'] }, { $eq: ['$userId', userObjId] }],
+                  },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: '_userPerm',
+          },
+        });
+
+        pipeline.push({
+          $match: {
+            $or: [
+              { forwardedBy: userObjId },
+              { targetUserId: userObjId },
+              { receivedBy: userObjId },
+              { recalledBy: userObjId },
+              { '_userPerm.0': { $exists: true } },
+              ...(deptObjId
+                ? [
+                    {
+                      '_doc.departmentId': deptObjId,
+                      '_doc.isDeletedForOriginDept': { $ne: true },
+                      '_doc.accessControl': { $in: allowedOriginAccess },
+                    },
+                    {
+                      targetDepartmentId: deptObjId,
+                      status: 'receive',
+                      accessControl: { $in: allowedFwdAccess },
+                    },
+                  ]
+                : []),
+            ],
+          },
+        });
       }
-      const document = await Document.findById(documentId);
-      if (!document) {
+    }
+
+    // Derive statusUpdateTime, effectiveRemarks & compute isCurrent per documentId before optional filters
+    pipeline.push(
+      { $addFields: COMPUTED_STATUS_FIELDS },
+      { $sort: { statusUpdateTime: -1, createdAt: -1 } },
+      { $group: { _id: '$documentId', docs: { $push: '$$ROOT' } } },
+      { $unwind: { path: '$docs', includeArrayIndex: '_docRank' } },
+      { $replaceRoot: { newRoot: { $mergeObjects: ['$docs', { isCurrent: { $eq: ['$_docRank', 0] } }] } } }
+    );
+
+    // Optional post-filters
+    const postMatch = {};
+    if (employeeId && isValidObjectId(employeeId)) {
+      const empObjId = toObjectId(employeeId);
+      postMatch.$or = [
+        { forwardedBy: empObjId },
+        { targetUserId: empObjId },
+        { receivedBy: empObjId },
+        { recalledBy: empObjId },
+      ];
+    }
+
+    if (status) {
+      const normStatus = normalizeForwardStatus(status);
+      postMatch.status = normStatus;
+    }
+
+    const rawPhysicalFilter =
+      isPhysicalFileReceived !== undefined ? isPhysicalFileReceived : isphysicalfilereceived;
+    if (rawPhysicalFilter !== undefined) {
+      postMatch.isPhysicalFileReceived = rawPhysicalFilter === 'true' || rawPhysicalFilter === true;
+    }
+
+    if (isCurrent !== undefined) {
+      postMatch.isCurrent = isCurrent === 'true' || isCurrent === true;
+    }
+
+    if (dateFrom || dateTo) {
+      postMatch.statusUpdateTime = {};
+      if (dateFrom) {
+        const from = new Date(dateFrom);
+        if (!Number.isNaN(from.getTime())) postMatch.statusUpdateTime.$gte = from;
+      }
+      if (dateTo) {
+        const to = new Date(dateTo);
+        if (!Number.isNaN(to.getTime())) {
+          to.setHours(23, 59, 59, 999);
+          postMatch.statusUpdateTime.$lte = to;
+        }
+      }
+      if (Object.keys(postMatch.statusUpdateTime).length === 0) {
+        delete postMatch.statusUpdateTime;
+      }
+    }
+
+    if (Object.keys(postMatch).length > 0) {
+      pipeline.push({ $match: postMatch });
+    }
+
+    // Single $facet computes total count & populates only the paginated slice
+    pipeline.push({
+      $facet: {
+        totalCount: [{ $count: 'total' }],
+        paginatedData: [
+          { $sort: { statusUpdateTime: -1, createdAt: -1 } },
+          { $skip: skip },
+          { $limit: pageSize },
+          ...buildForwardEntityLookupStages(),
+          { $addFields: { documentId: '$_doc' } },
+          { $project: { _doc: 0, _originDept: 0, _userPerm: 0, __v: 0 } },
+        ],
+      },
+    });
+
+    // Run document access verification in parallel when filtered by a specific documentId
+    const [docAggList, forwardAggList] = await Promise.all([
+      documentId
+        ? Document.aggregate(buildDocumentAccessAndTimelinePipeline(documentId, req.user, false))
+        : Promise.resolve(null),
+      DocumentForward.aggregate(pipeline),
+    ]);
+
+    if (documentId) {
+      const docAgg = docAggList?.[0];
+      if (!docAgg) {
         return res.status(404).json({ success: false, message: 'Document not found' });
       }
-      const hasAccess = await verifyUserDocumentAccess(req.user, document);
-      if (!hasAccess) {
+      if (!hasDocumentAccessFromAgg(req.user, docAgg)) {
         return res.status(403).json({
           success: false,
           message: 'Forbidden: You do not have permission to view status for this document',
         });
       }
-      query.documentId = document._id;
-    } else {
-      // If no specific document is requested, scope query for non-super admins
-      if (req.user.role === 'ministry_admin' && req.user.ministryId) {
-        const ministryDeptIds = await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
-        const docIds = await Document.find({ departmentId: { $in: ministryDeptIds } }).distinct('_id');
-        query.documentId = { $in: docIds };
-      } else if (req.user.role === 'department_admin' && req.user.departmentId) {
-        const forwardedDocIds = await DocumentForward.find({
-          targetDepartmentId: req.user.departmentId,
-          isDeletedForDept: false,
-        }).distinct('documentId');
-        const originDocIds = await Document.find({
-          departmentId: req.user.departmentId,
-          isDeletedForOriginDept: false,
-        }).distinct('_id');
-        query.documentId = { $in: [...originDocIds, ...forwardedDocIds] };
-      } else if (req.user.role === 'employee') {
-        const userId = req.user.id || req.user._id;
-        const userDept = req.user.departmentId;
-
-        const [originDocs, forwardedDocIds, permittedDocIds] = await Promise.all([
-          userDept
-            ? Document.find({
-                departmentId: userDept,
-                isDeletedForOriginDept: false,
-                accessControl: req.user.isAuthorizedOfficer
-                  ? { $in: ['general', 'all_employees', 'department_only', 'restricted'] }
-                  : { $in: ['general', 'all_employees', 'department_only'] },
-              }).distinct('_id')
-            : [],
-          userDept
-            ? DocumentForward.find({
-                targetDepartmentId: userDept,
-                isDeletedForDept: false,
-                accessControl: req.user.isAuthorizedOfficer
-                  ? { $in: ['general', 'all_employees', 'restricted'] }
-                  : { $in: ['general', 'all_employees'] },
-              }).distinct('documentId')
-            : [],
-          DocumentPermission.find({ userId }).distinct('documentId'),
-        ]);
-
-        const allowedDocIds = [
-          ...new Set([
-            ...originDocs.map((id) => id.toString()),
-            ...forwardedDocIds.map((id) => id.toString()),
-            ...permittedDocIds.map((id) => id.toString()),
-          ]),
-        ].map((id) => new mongoose.Types.ObjectId(id));
-
-        query.$or = [{ employeeId: userId }, { documentId: { $in: allowedDocIds } }];
-      }
     }
 
-    if (employeeId && isValidObjectId(employeeId)) {
-      query.employeeId = employeeId;
-    }
-
-    if (status && VALID_STATUSES.includes(status.toLowerCase().trim())) {
-      query.status = status.toLowerCase().trim();
-    }
-
-    if (isCurrent !== undefined) {
-      query.isCurrent = isCurrent === 'true' || isCurrent === true;
-    }
-
-    if (dateFrom || dateTo) {
-      query.statusUpdateTime = {};
-      if (dateFrom) query.statusUpdateTime.$gte = new Date(dateFrom);
-      if (dateTo) {
-        const to = new Date(dateTo);
-        to.setHours(23, 59, 59, 999);
-        query.statusUpdateTime.$lte = to;
-      }
-    }
-
-    const [total, statuses] = await Promise.all([
-      DocumentWorkflowStatus.countDocuments(query),
-      DocumentWorkflowStatus.find(query)
-        .populate('documentId', 'title fileNumber status departmentId')
-        .populate('employeeId', 'name employeeId designation email')
-        .populate('departmentId', 'name code')
-        .sort({ statusUpdateTime: -1 })
-        .skip(skip)
-        .limit(pageSize),
-    ]);
+    const aggResult = forwardAggList?.[0] || {};
+    const total = aggResult.totalCount?.[0]?.total || 0;
+    const rawItems = aggResult.paginatedData || [];
+    const statuses = rawItems.map((item) => formatForwardWorkflowItem(item));
 
     res.status(200).json(
       formatPaginatedResponse({
@@ -342,46 +494,7 @@ export const listDocumentWorkflowStatuses = async (req, res, next) => {
 };
 
 /**
- * 3. Get Document Status Details by ID
- * Route: GET /api/document-statuses/:id
- */
-export const getDocumentWorkflowStatusById = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid status ID format' });
-    }
-
-    const statusRecord = await DocumentWorkflowStatus.findById(id)
-      .populate('documentId', 'title fileNumber status departmentId accessControl targetAudience isDeletedForOriginDept')
-      .populate('employeeId', 'name employeeId designation email departmentId')
-      .populate('departmentId', 'name code');
-
-    if (!statusRecord) {
-      return res.status(404).json({ success: false, message: 'Document workflow status record not found' });
-    }
-
-    // Verify document access
-    const hasAccess = await verifyUserDocumentAccess(req.user, statusRecord.documentId);
-    if (!hasAccess && statusRecord.employeeId?._id?.toString() !== (req.user.id || req.user._id)?.toString()) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: You do not have permission to view status for this document',
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: statusRecord,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 4. Get Status Timeline for a Document
+ * 2. Get Status Timeline for a Document (single-roundtrip Document + DocumentForward aggregation)
  * Route: GET /api/document-statuses/document/:documentId
  */
 export const getDocumentStatusHistory = async (req, res, next) => {
@@ -392,180 +505,48 @@ export const getDocumentStatusHistory = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid document ID format' });
     }
 
-    const document = await Document.findById(documentId);
-    if (!document) {
+    const [docAgg] = await Document.aggregate(
+      buildDocumentAccessAndTimelinePipeline(documentId, req.user, true)
+    );
+
+    if (!docAgg) {
       return res.status(404).json({ success: false, message: 'Document not found' });
     }
 
-    const hasAccess = await verifyUserDocumentAccess(req.user, document);
-    if (!hasAccess) {
+    if (!hasDocumentAccessFromAgg(req.user, docAgg)) {
       return res.status(403).json({
         success: false,
         message: 'Forbidden: You do not have permission to view this document history',
       });
     }
 
-    const history = await DocumentWorkflowStatus.find({ documentId: document._id })
-      .populate('employeeId', 'name employeeId designation email')
-      .populate('departmentId', 'name code')
-      .sort({ statusUpdateTime: -1 });
+    const docSummary = {
+      _id: docAgg._id,
+      title: docAgg.title,
+      fileNumber: docAgg.fileNumber,
+      status: docAgg.status || 'active',
+      departmentId: docAgg.departmentId,
+      currentHolderId: docAgg.currentHolderId || null,
+    };
+
+    const history = (docAgg.forwards || []).map((fwd, index) =>
+      formatForwardWorkflowItem({ ...fwd, documentId: docSummary }, index === 0)
+    );
 
     res.status(200).json({
       success: true,
       data: {
         document: {
-          _id: document._id,
-          title: document.title,
-          fileNumber: document.fileNumber,
-          currentStatus: history.find((h) => h.isCurrent)?.status || 'draft',
+          _id: docAgg._id,
+          title: docAgg.title,
+          fileNumber: docAgg.fileNumber,
+          status: docAgg.status || 'active',
+          currentStatus: history[0]?.status || 'draft',
+          currentHolderId: docAgg.currentHolderId || null,
         },
         totalHistory: history.length,
         history,
       },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 5. Update Status Record
- * Route: PATCH /api/document-statuses/:id
- */
-export const updateDocumentWorkflowStatus = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const {
-      status,
-      remarks,
-      isPhysicalFileReceived,
-      isphysicalfilereceived,
-      physicalFileReceivedTime,
-      physicalfilereceivedtime,
-    } = req.body;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid status ID format' });
-    }
-
-    const statusRecord = await DocumentWorkflowStatus.findById(id);
-    if (!statusRecord) {
-      return res.status(404).json({ success: false, message: 'Status record not found' });
-    }
-
-    const currentUserId = (req.user.id || req.user._id)?.toString();
-    const isOwner = statusRecord.employeeId?.toString() === currentUserId;
-    const isSuperAdmin = req.user.role === 'super_admin';
-
-    if (!isOwner && !isSuperAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: You can only update your own status records',
-      });
-    }
-
-    if (status !== undefined) {
-      let normalized = status.toString().toLowerCase().trim();
-      if (normalized === 'approved') normalized = 'approve';
-      if (normalized === 'received') normalized = 'receive';
-      if (!VALID_STATUSES.includes(normalized)) {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid status '${status}'. Must be one of: ${VALID_STATUSES.join(', ')}`,
-        });
-      }
-      statusRecord.status = normalized;
-      statusRecord.statusUpdateTime = new Date();
-    }
-
-    if (remarks !== undefined) {
-      statusRecord.remarks = remarks.toString().trim();
-    }
-
-    // Handle isPhysicalFileReceived & physicalFileReceivedTime
-    const rawPhysical = isPhysicalFileReceived !== undefined ? isPhysicalFileReceived : isphysicalfilereceived;
-    if (rawPhysical !== undefined) {
-      const boolVal = rawPhysical === true || rawPhysical === 'true';
-      statusRecord.isPhysicalFileReceived = boolVal;
-      if (boolVal) {
-        const rawTime = physicalFileReceivedTime || physicalfilereceivedtime;
-        statusRecord.physicalFileReceivedTime = rawTime ? new Date(rawTime) : (statusRecord.physicalFileReceivedTime || new Date());
-      } else {
-        statusRecord.physicalFileReceivedTime = null;
-      }
-    } else {
-      const rawTime = physicalFileReceivedTime || physicalfilereceivedtime;
-      if (rawTime !== undefined) {
-        statusRecord.physicalFileReceivedTime = rawTime ? new Date(rawTime) : null;
-        if (statusRecord.physicalFileReceivedTime) {
-          statusRecord.isPhysicalFileReceived = true;
-        }
-      }
-    }
-
-    await statusRecord.save();
-
-    const populated = await DocumentWorkflowStatus.findById(id)
-      .populate('documentId', 'title fileNumber status')
-      .populate('employeeId', 'name employeeId designation email')
-      .populate('departmentId', 'name code');
-
-    res.status(200).json({
-      success: true,
-      message: 'Document status record updated successfully',
-      data: populated,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 6. Delete Status Record
- * Route: DELETE /api/document-statuses/:id
- */
-export const deleteDocumentWorkflowStatus = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid status ID format' });
-    }
-
-    const statusRecord = await DocumentWorkflowStatus.findById(id);
-    if (!statusRecord) {
-      return res.status(404).json({ success: false, message: 'Status record not found' });
-    }
-
-    const currentUserId = (req.user.id || req.user._id)?.toString();
-    const isOwner = statusRecord.employeeId?.toString() === currentUserId;
-    const isSuperAdmin = req.user.role === 'super_admin';
-
-    if (!isOwner && !isSuperAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: You can only delete your own status records',
-      });
-    }
-
-    const wasCurrent = statusRecord.isCurrent;
-    const docId = statusRecord.documentId;
-
-    await DocumentWorkflowStatus.findByIdAndDelete(id);
-
-    // If deleted record was marked isCurrent, promote the latest remaining one
-    if (wasCurrent) {
-      const latestRemaining = await DocumentWorkflowStatus.findOne({ documentId: docId })
-        .sort({ statusUpdateTime: -1 });
-      if (latestRemaining) {
-        latestRemaining.isCurrent = true;
-        await latestRemaining.save();
-      }
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Document status record deleted successfully',
     });
   } catch (error) {
     next(error);

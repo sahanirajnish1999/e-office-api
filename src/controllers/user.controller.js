@@ -8,7 +8,7 @@ import { DocumentPermission } from '../models/document.permission.model.js';
 import { Notification } from '../models/notification.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { sendAccountCreatedEmail } from '../utils/mail.util.js';
-import { generateNextEmployeeId } from '../utils/user.util.js';
+import { generateNextEmployeeId, validatePermissionsInput } from '../utils/user.util.js';
 import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
 
 /**
@@ -25,12 +25,22 @@ export const createMinistryAdmin = async (req, res, next) => {
       phone,
       designation,
       isAuthorizedOfficer,
+      permissions,
     } = req.body;
 
     if (!name || !email || !password || !ministryId) {
       return res.status(400).json({
         success: false,
         message: 'Name, email, password, and ministryId are required',
+      });
+    }
+
+    const permCheck = validatePermissionsInput(permissions);
+    if (!permCheck.valid) {
+      return res.status(permCheck.status).json({
+        success: false,
+        message: permCheck.message,
+        ...(permCheck.validKeys ? { validKeys: permCheck.validKeys } : {}),
       });
     }
 
@@ -86,7 +96,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       }
     }
 
-    const admin = await User.create({
+    const adminData = {
       name: name.trim(),
       email: normalizedEmail,
       password,
@@ -96,7 +106,13 @@ export const createMinistryAdmin = async (req, res, next) => {
       phone: normalizedPhone,
       designation: designation || 'Ministry Administrator',
       isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
-    });
+    };
+
+    if (permCheck.provided) {
+      adminData.permissions = permCheck.permissions;
+    }
+
+    const admin = await User.create(adminData);
 
     try {
       await sendAccountCreatedEmail({
@@ -142,6 +158,15 @@ export const createDepartmentAdmin = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         message: 'Name, email, password, and departmentId are required',
+      });
+    }
+
+    const permCheck = validatePermissionsInput(permissions);
+    if (!permCheck.valid) {
+      return res.status(permCheck.status).json({
+        success: false,
+        message: permCheck.message,
+        ...(permCheck.validKeys ? { validKeys: permCheck.validKeys } : {}),
       });
     }
 
@@ -225,8 +250,8 @@ export const createDepartmentAdmin = async (req, res, next) => {
       isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
     };
 
-    if (permissions && typeof permissions === 'object') {
-      adminData.permissions = permissions;
+    if (permCheck.provided) {
+      adminData.permissions = permCheck.permissions;
     }
 
     const admin = await User.create(adminData);
@@ -306,31 +331,16 @@ export const updateLastActiveTime = async (req, res, next) => {
   }
 };
 
-const VALID_PERMISSIONS = [
-  'canViewDashboard', 'canViewMyFiles', 'canCreateFile', 'canUploadDocuments',
-  'canCreateReplica', 'canHighlightDocuments', 'canAddRemarks', 'canViewReceivedFiles',
-  'canSearchFiles', 'canAccessWorkspace', 'canUseStickyNotes', 'canAddOfficialNoting',
-  'canApproveNoting', 'canUseSpellingSynonyms', 'canManageReminders', 'canViewNotifications',
-  'canWithdrawFile', 'canDeletePartial', 'canDeletePermanent', 'canViewApprovals', 'canViewProfile',
-];
-
 // Super Admin: update permissions of ANY user
 export const superAdminUpdatePermissions = async (req, res, next) => {
   try {
     const { userId } = req.params;
-    const updates = req.body;
-
-    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
-      return res.status(400).json({ success: false, message: 'Request body must be a permissions object' });
-    }
-
-    // Filter only valid permission keys
-    const invalidKeys = Object.keys(updates).filter((k) => !VALID_PERMISSIONS.includes(k));
-    if (invalidKeys.length > 0) {
-      return res.status(400).json({
+    const permCheck = validatePermissionsInput(req.body, { required: true });
+    if (!permCheck.valid) {
+      return res.status(permCheck.status).json({
         success: false,
-        message: `Invalid permission keys: ${invalidKeys.join(', ')}`,
-        validKeys: VALID_PERMISSIONS,
+        message: permCheck.message,
+        ...(permCheck.validKeys ? { validKeys: permCheck.validKeys } : {}),
       });
     }
 
@@ -358,10 +368,7 @@ export const superAdminUpdatePermissions = async (req, res, next) => {
 
     // Build dot-notation update for nested permissions
     const permissionUpdate = {};
-    for (const [key, value] of Object.entries(updates)) {
-      if (typeof value !== 'boolean') {
-        return res.status(400).json({ success: false, message: `Permission value for '${key}' must be a boolean` });
-      }
+    for (const [key, value] of Object.entries(permCheck.permissions)) {
       permissionUpdate[`permissions.${key}`] = value;
     }
 
@@ -387,24 +394,18 @@ export const superAdminUpdatePermissions = async (req, res, next) => {
 export const deptAdminUpdatePermissions = async (req, res, next) => {
   try {
     const { userId } = req.params;
-    const updates = req.body;
     const adminDeptId = req.user.departmentId?.toString();
 
     if (!adminDeptId) {
       return res.status(403).json({ success: false, message: 'Department admin is not assigned to any department' });
     }
 
-    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
-      return res.status(400).json({ success: false, message: 'Request body must be a permissions object' });
-    }
-
-    // Filter only valid permission keys
-    const invalidKeys = Object.keys(updates).filter((k) => !VALID_PERMISSIONS.includes(k));
-    if (invalidKeys.length > 0) {
-      return res.status(400).json({
+    const permCheck = validatePermissionsInput(req.body, { required: true });
+    if (!permCheck.valid) {
+      return res.status(permCheck.status).json({
         success: false,
-        message: `Invalid permission keys: ${invalidKeys.join(', ')}`,
-        validKeys: VALID_PERMISSIONS,
+        message: permCheck.message,
+        ...(permCheck.validKeys ? { validKeys: permCheck.validKeys } : {}),
       });
     }
 
@@ -425,10 +426,7 @@ export const deptAdminUpdatePermissions = async (req, res, next) => {
 
     // Build dot-notation update for nested permissions
     const permissionUpdate = {};
-    for (const [key, value] of Object.entries(updates)) {
-      if (typeof value !== 'boolean') {
-        return res.status(400).json({ success: false, message: `Permission value for '${key}' must be a boolean` });
-      }
+    for (const [key, value] of Object.entries(permCheck.permissions)) {
       permissionUpdate[`permissions.${key}`] = value;
     }
 
