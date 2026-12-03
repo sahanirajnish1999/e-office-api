@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import {
   createDocument,
-  createDocumentV2,
   searchAndListDocuments,
   getDocumentById,
   updatePermissions,
@@ -22,13 +21,12 @@ import {
   permanentDelete,
   getDocumentLogs,
   getAllDocumentLogs,
-  createDocumentLog,
   getMyDocumentCounts,
   searchAndListDocumentsAlphabetical,
   archiveDocument,
   listArchivedDocuments,
   upsertDocumentContact,
-  attachReceiptsToFile,
+  getAvailableReceiptsForDocument,
   attachReceiptNumbersToFile,
   getDocumentReceipts,
   detachDocumentReceipt,
@@ -90,12 +88,6 @@ router.post(
   autoCleanupOnError,
   createDocument
 );
-router.post(
-  '/v2',
-  authorizeRoles('super_admin', 'department_admin'),
-  checkPermission('canUploadDocuments'),
-  createDocumentV2
-);
 router.get('/', checkPermission('canViewMyFiles'), searchAndListDocuments);
 
 // 2. Document Details & Logs
@@ -112,7 +104,6 @@ router.get('/forward/pending-receipt', getPendingReceiptForwards);
 router.get('/:id', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentById);
 router.put('/:id/contact', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), upsertDocumentContact);
 router.get('/:id/logs', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentLogs);
-router.post('/:id/logs', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), createDocumentLog);
 
 // 3. Permissions Management (Pattern B: Handles 500 - 2,000+ users cleanly)
 router.patch(
@@ -149,25 +140,21 @@ router.get(
 );
 router.post(
   '/:id/forward',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
   checkDocumentAccess('canView'),
   forwardDocument
 );
 router.post(
   '/:id/forward/:forwardId/send',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
   checkDocumentAccess('canView'),
   sendDraftForward
 );
 router.post(
   '/:id/forward/:forwardId/resend',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
   checkDocumentAccess('canView'),
   resendForward
 );
 router.post(
   '/:id/forward/:forwardId/recall',
-  authorizeRoles('super_admin', 'ministry_admin', 'department_admin'),
   checkDocumentAccess('canView'),
   recallForward
 );
@@ -210,7 +197,7 @@ router.patch('/:id/stickies/:stickyId/approve', checkDocumentAccess('canView'), 
 router.delete('/:id/stickies/:stickyId', checkPermission('canUseStickyNotes'), checkDocumentAccess('canView'), deleteSticky);
 
 // 5.2 Attach Receipts (Table of Correspondences)
-router.post('/:id/receipts/attach', checkDocumentAccess('canView'), attachReceiptsToFile);
+router.get('/:id/receipts/available', checkDocumentAccess('canView'), getAvailableReceiptsForDocument);
 router.post('/:id/receipts/attach-numbers', checkDocumentAccess('canView'), attachReceiptNumbersToFile);
 router.get('/:id/receipts', checkDocumentAccess('canView'), getDocumentReceipts);
 router.delete('/:id/receipts/:attachmentId', checkDocumentAccess('canView'), detachDocumentReceipt);

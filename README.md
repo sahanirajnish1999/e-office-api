@@ -18,8 +18,8 @@ A modular Express.js & MongoDB (Mongoose) backend implementing a **Ministry → 
    - **Static Dropdown Options (`/api/document-options`)**: Zero-DB-query public endpoint returning `{ name, value }` enums from `src/config/document.options.js`.
 
 3. **Forwarding Custody Lifecycle & Workflow Statuses**:
-   - Forward documents to target Departments or specific Officers with lifecycle stages: `draft` → `send` → `resend` → `recall` / `receive` (tracking `isPhysicalFileReceived` and `physicalFileReceivedTime`; recipient permissions stay locked until received).
-   - Track formal status transitions (`draft`, `back`, `approve`, `sent`, `receive`) through `/api/document-statuses`.
+   - Forward documents to target Departments or specific Officers with lifecycle stages: `draft` → `sent` → `resend` → `recall` / `receive` (tracking `isPhysicalFileReceived`, `physicalFileReceivedTime`, and `receiveRemarks` directly in `DocumentForward`; recipient permissions stay locked until received).
+   - Query live status listings & chronological timelines (`draft`, `sent`, `resend`, `receive`, `recalled`) aggregated directly from `DocumentForward` via `/api/document-statuses`.
 
 4. **Collaboration, Digital Signatures & Audit Logs**:
    - **Remarks & Stickies**: Contextual remarks (`DocumentRemark`), document sticky notes (`DocumentSticky` with approval), and personal workspace notes (`VirtualStickyNote`).
@@ -65,7 +65,7 @@ Following the **dot-separated lowercase naming convention**:
     │   ├── document.replica.controller.js     # File replica proposals & admin review
     │   ├── document.signature.controller.js   # OTP-based digital signature request & review
     │   ├── document.sticky.controller.js      # Document sticky notes & approval
-    │   ├── document.workflow.status.controller.js # Formal document workflow status tracking
+    │   ├── document.workflow.status.controller.js # Aggregated document status list & timeline from DocumentForward
     │   ├── email.request.controller.js        # Email change requests & Super Admin approval
     │   ├── employee.controller.js             # Scoped employee onboarding & directory listing
     │   ├── ministry.controller.js             # Ministry hierarchy CRUD
@@ -93,7 +93,6 @@ Following the **dot-separated lowercase naming convention**:
     │   ├── document.replica.model.js          # Proposed document replicas schema
     │   ├── document.signature.model.js        # Digital signature OTP & verification audit schema
     │   ├── document.sticky.model.js           # Document-attached sticky notes schema
-    │   ├── document.workflow.status.model.js  # Document workflow status history & physical file receipt
     │   ├── email.request.model.js             # Pending/reviewed email change requests schema
     │   ├── ministry.model.js                  # Ministry top-level hierarchy schema
     │   ├── notification.model.js              # Broadcast & targeted notifications schema
@@ -197,22 +196,22 @@ ORG_LOGO_URL=
 | `GET` | `/api/documents/:id` | `canViewMyFiles` + `canView` | Full document details, linked `DocumentContact`, files, forwards, remarks, stickies, replicas |
 | `PUT` | `/api/documents/:id/contact` | `canViewMyFiles` + `canView` | Create or update `DocumentContact` (`documentId`-linked) |
 | `PATCH` / `GET` / `POST` / `DELETE` | `/api/documents/:id/permissions*` | Super / Ministry / Dept Admin | Update audience, list paginated permissions, bulk grant, or revoke access |
-| `POST` / `GET` | `/api/documents/:id/forward*` & `/forward/pending-receipt` | Admin (`forward`/`send`/`resend`/`recall`) / Recipient (`receive`) | Multi-stage forwarding (`action`, `dueDate`, `notifyThrough`, `intimateTo`) & physical receipt tracking |
-| `POST` | `/api/documents/:id/receipts/attach` | Permitted Accessors | Bulk attach Receipt(s) into the File's Table of Correspondences (TOC) |
+| `POST` / `GET` | `/api/documents/:id/forward*` & `/forward/pending-receipt` | Permitted Accessors (`forward`/`send`/`resend`/`recall`) / Recipient (`receive`) | Multi-stage forwarding (`action`, `dueDate`, `notifyThrough`, `intimateTo`) & physical receipt tracking |
+| `POST` / `GET` / `DELETE` | `/api/documents/:id/receipts/available`, `/attach-numbers` & `/receipts` | Permitted Accessors | Search available receipts, attach receipts to File (`receiptIds`, required `remark`/`remarks`), list TOC attachments, or detach |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/remarks*` | Permitted (`canRemark` / `canView`) | Document remarks CRUD |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/stickies*` | Permitted (`canUseStickyNotes`) / Admin (`approve`) | Sticky notes (green/yellow) with edit, approval & send lock |
 | `POST` / `PATCH` / `GET` | `/api/documents/:id/signatures*` | Permitted / Admin (`review`) | Digital signature OTP request, OTP verify, and admin review |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/files*` | `canUploadDocuments` / `canView` / Admin | Multi-file attachments upload, inspect, review, delete |
 | `POST` / `GET` / `PATCH` | `/api/documents/:id/replicas*` & `/api/documents/replicas/:replicaId/review` | `canCreateReplica` / Admin | Suggest document revisions & review replicas |
 | `PATCH` / `DELETE` | `/api/documents/:id/withdraw`, `/archive` (`/preserve`), `/my-access`, `/department`, `/permanent` | Role & Permission scoped | Withdraw, preserve, partial self/dept delete, or Super Admin permanent purge |
-| `GET` / `POST` | `/api/documents/:id/logs` | `canViewMyFiles` + `canView` | Per-document audit history & log creation |
+| `GET` | `/api/documents/:id/logs` | `canViewMyFiles` + `canView` | Per-document auto-recorded audit history |
 
 ### Supporting Modules
 | Base Path | Endpoints | Access | Purpose |
 | :--- | :--- | :--- | :--- |
-| `/api/receipts` | `POST /`, `GET /`, `GET /:id`, `POST /:id/forward`, `POST /:id/create-file`, `PATCH /:id/close` | Authenticated | Diarize Receipts (Dak), Inbox/Sent/Unattached search, forward & convert to File |
+| `/api/receipts` | `POST /`, `GET /`, `GET /admin`, `GET /:id`, `POST /:id/forward`, `POST /:id/create-file`, `PATCH /:id/close` | Authenticated (`GET /admin`: Admins only) | Diarize Receipts (Dak), Inbox/Created/Sent search, role-scoped admin listing, forward & convert to File |
 | `/api/document-options` | `GET /` (`?optionType=...&mainCategory=...`) | **Public** | Static `{ name, value }` enums (`language`, `forms_of_communication`, `delivery_mode`, `mode`, `sender_type`, `vip`, `main_category`, `sub_category`, `priority`, `forward_action`) |
-| `/api/document-statuses` | `POST /`, `GET /`, `GET /document/:documentId`, `GET/PATCH/DELETE /:id` | Authenticated + Document access | Document workflow status transitions (`draft`, `back`, `approve`, `sent`, `receive`) |
+| `/api/document-statuses` | `GET /`, `GET /document/:documentId` | Authenticated + Document access | Aggregated workflow status list & per-document timeline from `DocumentForward` (`draft`, `sent`, `resend`, `receive`, `recalled`) |
 | `/api/stickies` | `POST /`, `GET /document/:documentId`, `PATCH /:id`, `PATCH /:id/approve`, `DELETE /:id` | `canUseStickyNotes` / `canViewMyFiles` | Standalone document sticky notes (locked after file send) |
 | `/api/virtual-stickies` | `POST /`, `GET /`, `GET /:noteId`, `PATCH /:noteId`, `DELETE /:noteId` (and `/api/documents/:id/virtual-stickies`) | Authenticated | Personal color-coded pinned virtual sticky notes |
 | `/api/notifications` | `GET /my`, `GET /counts`, `PATCH /mark-all-read`, `GET /`, `POST /`, `GET /:id`, `PATCH /:id/read`, `PATCH/DELETE /:id` | `canViewNotifications` / `canManageReminders` | Broadcast/targeted notifications & read receipts |

@@ -16,7 +16,6 @@ import { VirtualStickyNote } from '../models/virtual.sticky.model.js';
 import { User } from '../models/user.model.js';
 import { Receipt } from '../models/receipt.model.js';
 import { DocumentReceipt } from '../models/document.receipt.model.js';
-import { DocumentWorkflowStatus } from '../models/document.workflow.status.model.js';
 import { Notification } from '../models/notification.model.js';
 import { DOCUMENT_OPTIONS } from '../config/document.options.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
@@ -46,6 +45,43 @@ const lockSentDocumentStickies = async (documentId) => {
   ).catch((err) => {
     console.warn('Warning locking green stickies on forward:', err.message);
   });
+};
+
+const notifyForwardRecipients = async ({
+  document,
+  sender,
+  recipientUserId,
+  recipientEmpId = '',
+  intimateTo = [],
+  priority = 'routine',
+  remarks = '',
+}) => {
+  const cleanRemarks = String(remarks || '').trim();
+  const notifPriority = toNotificationPriority(priority);
+  const targets = new Map();
+  if (recipientUserId) {
+    targets.set(recipientUserId.toString(), { userId: recipientUserId, empId: recipientEmpId });
+  }
+  for (const uid of parseStringArray(intimateTo)) {
+    if (isValidObjectId(uid) && !targets.has(uid.toString())) {
+      targets.set(uid.toString(), { userId: uid, empId: '' });
+    }
+  }
+  for (const { userId, empId } of targets.values()) {
+    await Notification.create({
+      title: `File Forwarded: ${document.fileNumber || document.title}`,
+      message: `Document "${document.title}" has been forwarded to you by ${sender.name || sender.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
+      fileReferenceNumber: document.fileNumber || '',
+      fileReferenceId: document._id,
+      priority: notifPriority,
+      broadcast: 'specific_user',
+      targetUser: userId,
+      ...(empId ? { targetEmployeeId: empId } : {}),
+      createdBy: sender.id || sender._id,
+      classification: 'Workflow Directive',
+      status: 'active',
+    });
+  }
 };
 
 const resolveFileCreationContext = async ({
@@ -203,6 +239,7 @@ export const createDocument = async (req, res, next) => {
       fileDate,
       highlights,
       remarks,
+      remark,
       openingRemarks,
       previousReferences,
       laterReferences,
@@ -223,7 +260,7 @@ export const createDocument = async (req, res, next) => {
     } = req.body;
 
     const finalPageNumber = parseInt(pageNumber || filePageNumber || 1, 10) || 1;
-    const finalSubject = (subject || fileSubject || description || '').trim();
+    const finalSubject = (subject || fileSubject || description || title || fileTitle || '').trim();
     const finalTitle = (title || fileTitle || finalSubject).trim();
     const finalRegistrationDate = registrationDate || fileDate || new Date();
 
@@ -274,6 +311,7 @@ export const createDocument = async (req, res, next) => {
       departmentId,
       fileNumber,
       compNo,
+      allowDefaultDeptForSuperAdmin: true,
     });
     if (ctx.errorStatus) {
       return res.status(ctx.errorStatus).json({
@@ -376,7 +414,7 @@ export const createDocument = async (req, res, next) => {
       accessControl: chosenAccess,
       registrationDate: new Date(finalRegistrationDate),
       highlights: parsedHighlights,
-      openingRemarks: String(openingRemarks || remarks || '').trim(),
+      openingRemarks: String(openingRemarks || remarks || remark || '').trim(),
       previousReferences: parsedPreviousReferences,
       laterReferences: parsedLaterReferences,
       language: cleanLanguage,
@@ -403,103 +441,13 @@ export const createDocument = async (req, res, next) => {
       fallbackFileNumber: fileNumber,
     });
 
-    const responseData = document.toObject ? document.toObject() : { ...document._doc };
+    const responseData = document.toObject ? document.toObject() : { ...(document._doc || document) };
     responseData.files = createdDocumentFiles;
 
     res.status(201).json({
       success: true,
       message: 'Document uploaded and created successfully',
       data: responseData,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 1.1 Create Document v2 (Minimal fields version of 6.1.1)
- * Route: POST /api/documents/v2
- */
-export const createDocumentV2 = async (req, res, next) => {
-  try {
-    const {
-      fileNumber,
-      nature = 'electronic',
-      title,
-      subject,
-      mainCategory,
-      subCategory,
-      remark,
-      previousReferences,
-      laterReferences,
-      language,
-      departmentId,
-    } = req.body || {};
-
-    const chosenNature = String(nature || 'electronic').toLowerCase().trim();
-    if (!['electronic', 'physical'].includes(chosenNature)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid nature. Allowed options: 'electronic', 'physical'",
-      });
-    }
-
-    const cleanSubject = String(subject || title || '').trim();
-    const cleanTitle = String(title || cleanSubject).trim();
-    if (!cleanTitle || !cleanSubject) {
-      return res.status(400).json({
-        success: false,
-        message: 'Title or subject is required',
-      });
-    }
-
-    const ctx = await resolveFileCreationContext({
-      req,
-      departmentId,
-      fileNumber,
-      allowDefaultDeptForSuperAdmin: true,
-    });
-    if (ctx.errorStatus) {
-      return res.status(ctx.errorStatus).json({
-        success: false,
-        message: ctx.errorMessage,
-      });
-    }
-    const { targetDeptId, finalFileNumber, finalCompNo } = ctx;
-    const creatorId = req.user.id || req.user._id;
-
-    const document = await Document.create({
-      fileNumber: finalFileNumber,
-      compNo: finalCompNo,
-      nature: chosenNature,
-      fileType: 'non_sfs',
-      title: cleanTitle,
-      subject: cleanSubject,
-      priority: 'routine',
-      accessControl: 'general',
-      registrationDate: new Date(),
-      openingRemarks: String(remark || '').trim(),
-      previousReferences: parseStringArray(previousReferences),
-      laterReferences: parseStringArray(laterReferences),
-      language: String(language || '').trim(),
-      mainCategory: String(mainCategory || '').trim(),
-      subCategory: String(subCategory || '').trim(),
-      departmentId: targetDeptId,
-      createdBy: creatorId,
-      currentHolderId: creatorId,
-    });
-
-    await finalizeCreatedFile({
-      document,
-      req,
-      targetDeptId,
-      fallbackFileNumber: fileNumber,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Document (v2) created successfully',
-      data: document,
     });
   } catch (error) {
     next(error);
@@ -531,10 +479,10 @@ export const searchAndListDocuments = async (req, res, next) => {
     } = req.query;
 
     const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
-    if (cleanScope && !['inbox', 'sent', 'created', 'all'].includes(cleanScope)) {
+    if (cleanScope && !['inbox', 'sent', 'created'].includes(cleanScope)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created', 'all'",
+        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created'",
       });
     }
 
@@ -633,25 +581,34 @@ export const searchAndListDocuments = async (req, res, next) => {
       });
     }
 
-    // 2.5 e-Office scope filter: inbox | sent | created | all
+    // 2.5 e-Office scope filter: inbox | sent | created
     if (cleanScope === 'inbox') {
       const targetDeptObjId =
         userDeptId && isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
-      const pendingInboxDocIds = isUnmockedOffline(DocumentForward, 'distinct')
-        ? []
-        : await DocumentForward.distinct('documentId', {
-            $or: [
-              { targetUserId: userObjId },
-              ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
-            ],
-            status: { $in: ['sent', 'resend'] },
-            isDeletedForDept: false,
-          });
+      const targetOr = [
+        { targetUserId: userObjId },
+        ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
+      ];
+
+      const [pendingInboxDocIds, receivedInboxDocIds] = isUnmockedOffline(DocumentForward, 'distinct')
+        ? [[], []]
+        : await Promise.all([
+            DocumentForward.distinct('documentId', {
+              $or: targetOr,
+              status: { $in: ['sent', 'resend'] },
+              isDeletedForDept: false,
+            }),
+            DocumentForward.distinct('documentId', {
+              $or: [{ receivedBy: userObjId }, ...targetOr],
+              status: 'receive',
+              isDeletedForDept: false,
+            }),
+          ]);
 
       andClauses.push({
         $or: [
-          { currentHolderId: userObjId },
-          ...(pendingInboxDocIds.length > 0 ? [{ _id: { $in: pendingInboxDocIds } }] : []),
+          { _id: { $in: pendingInboxDocIds } },
+          { _id: { $in: receivedInboxDocIds }, currentHolderId: userObjId },
         ],
       });
     } else if (cleanScope === 'sent') {
@@ -1668,21 +1625,15 @@ export const forwardDocument = async (req, res, next) => {
           }
         }
 
-        if (recipientUserId) {
-          await Notification.create({
-            title: `File Forwarded: ${document.fileNumber || document.title}`,
-            message: `Document "${document.title}" has been forwarded to you by ${req.user.name || req.user.email}.${remarks ? ` Remarks: ${remarks}` : ''}`,
-            fileReferenceNumber: document.fileNumber || '',
-            fileReferenceId: document._id,
-            priority: toNotificationPriority(chosenPriority),
-            broadcast: 'specific_user',
-            targetUser: recipientUserId,
-            targetEmployeeId: recipientEmpId,
-            createdBy: req.user.id,
-            classification: 'Workflow Directive',
-            status: 'active',
-          });
-        }
+        await notifyForwardRecipients({
+          document,
+          sender: req.user,
+          recipientUserId,
+          recipientEmpId,
+          intimateTo: rawIntimateIds,
+          priority: chosenPriority,
+          remarks,
+        });
       } catch (err) {
         console.error('Failed to create forward notification:', err.message);
       }
@@ -1781,21 +1732,15 @@ export const sendDraftForward = async (req, res, next) => {
         }
       }
 
-      if (recipientUserId) {
-        await Notification.create({
-          title: `File Forwarded: ${document.fileNumber || document.title}`,
-          message: `Document "${document.title}" has been forwarded to you by ${req.user.name || req.user.email}.${forwardRecord.remarks ? ` Remarks: ${forwardRecord.remarks}` : ''}`,
-          fileReferenceNumber: document.fileNumber || '',
-          fileReferenceId: document._id,
-          priority: forwardRecord.priority || 'routine',
-          broadcast: 'specific_user',
-          targetUser: recipientUserId,
-          targetEmployeeId: recipientEmpId,
-          createdBy: req.user.id,
-          classification: 'Workflow Directive',
-          status: 'active',
-        });
-      }
+      await notifyForwardRecipients({
+        document,
+        sender: req.user,
+        recipientUserId,
+        recipientEmpId,
+        intimateTo: forwardRecord.intimateTo,
+        priority: forwardRecord.priority || 'routine',
+        remarks: forwardRecord.remarks,
+      });
     } catch (err) {
       console.error('Failed to create forward notification on send:', err.message);
     }
@@ -2129,6 +2074,9 @@ export const receiveForward = async (req, res, next) => {
     forwardRecord.status = 'receive';
     forwardRecord.receivedBy = req.user.id;
     forwardRecord.receivedTime = now;
+    if (remarks !== undefined && String(remarks).trim()) {
+      forwardRecord.receiveRemarks = String(remarks).trim();
+    }
 
     if (isPhysicalFileReceived === true || isPhysicalFileReceived === 'true') {
       forwardRecord.isPhysicalFileReceived = true;
@@ -2178,19 +2126,7 @@ export const receiveForward = async (req, res, next) => {
       await DocumentPermission.insertMany(permDocs, { ordered: false }).catch(() => {});
     }
 
-    // 2. Create DocumentWorkflowStatus ONLY now upon receipt
-    const workflowStatus = await DocumentWorkflowStatus.create({
-      documentId: document._id,
-      employeeId: req.user.id,
-      departmentId: req.user.departmentId || forwardRecord.targetDepartmentId,
-      status: 'receive',
-      statusUpdateTime: now,
-      remarks: remarks || 'Forwarded file acknowledged and received',
-      isPhysicalFileReceived: forwardRecord.isPhysicalFileReceived,
-      physicalFileReceivedTime: forwardRecord.physicalFileReceivedTime,
-    });
-
-    // 3. Create Audit DocumentLog
+    // 2. Create Audit DocumentLog
     await recordDocumentLog({
       fileId: document._id,
       fileNumber: document.fileNumber || '',
@@ -2206,12 +2142,25 @@ export const receiveForward = async (req, res, next) => {
       .populate('fromDepartmentId', 'name code')
       .populate('receivedBy', 'name employeeId designation email');
 
+    const finalForward = populated || forwardRecord;
+
     res.status(200).json({
       success: true,
       message: 'Document successfully received and custody accepted',
       data: {
-        forward: populated || forwardRecord,
-        workflowStatus,
+        forward: finalForward,
+        workflowStatus: {
+          _id: finalForward._id,
+          documentId: document._id,
+          employeeId: finalForward.receivedBy || req.user.id,
+          departmentId: finalForward.targetDepartmentId || req.user.departmentId,
+          status: finalForward.status,
+          statusUpdateTime: finalForward.receivedTime || now,
+          remarks: finalForward.receiveRemarks || finalForward.remarks || 'Forwarded file acknowledged and received',
+          isCurrent: true,
+          isPhysicalFileReceived: Boolean(finalForward.isPhysicalFileReceived),
+          physicalFileReceivedTime: finalForward.physicalFileReceivedTime || null,
+        },
       },
     });
   } catch (error) {
@@ -2437,10 +2386,11 @@ export const addSticky = async (req, res, next) => {
 
     await recordDocumentLog({
       fileId: document._id,
+      fileNumber: document.fileNumber || '',
       user: req.user,
       action: 'ADD_STICKY',
-      description: `Sticky note (${newSticky.color}, page ${newSticky.pageNumber}) attached by ${authorName}`,
-      details: { color: newSticky.color, note: newSticky.note, pageNumber: newSticky.pageNumber },
+      details: `Sticky note (${newSticky.color}, page ${newSticky.pageNumber}) attached by ${authorName}`,
+      req,
     });
 
     const allStickies = await DocumentSticky.find({ documentId: document._id }).sort({ createdAt: -1 });
@@ -3026,48 +2976,6 @@ export const getDocumentLogs = async (req, res, next) => {
         data: logs,
       })
     );
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 19. Create Document Activity Log Entry
- */
-export const createDocumentLog = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const { action, details, fileNumber } = req.body;
-
-    if (!action) {
-      return res.status(400).json({
-        success: false,
-        message: 'Action is required',
-      });
-    }
-
-    const document = req.document || (await Document.findById(id));
-    if (!document) {
-      return res.status(404).json({
-        success: false,
-        message: 'Document not found',
-      });
-    }
-
-    const log = await recordDocumentLog({
-      fileId: document._id,
-      fileNumber: fileNumber || document.fileNumber || '',
-      user: req.user,
-      action,
-      details: details || '',
-      req,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Document activity log created successfully',
-      data: log,
-    });
   } catch (error) {
     next(error);
   }
@@ -3701,15 +3609,77 @@ export const upsertDocumentContact = async (req, res, next) => {
 };
 
 /**
- * POST /api/documents/:id/receipts/attach
- * Bulk attach one or more unattached Receipts into this File's Table of Correspondences (TOC).
+ * GET /api/documents/:id/receipts/available
+ * Search available Receipts to attach into this File's Table of Correspondences (TOC).
  */
-export const attachReceiptsToFile = async (req, res, next) => {
+export const getAvailableReceiptsForDocument = async (req, res, next) => {
   try {
     const document = req.document;
-    const { receiptIds, remarks, markedAs = '' } = req.body || {};
+    const { year, search, nature } = req.query;
+    const { page, pageSize, skip } = getPaginationParams(req.query, 10, 100);
 
-    const ids = Array.isArray(receiptIds) ? receiptIds : parseStringArray(receiptIds);
+    let attachedNumbers = [];
+    if (!isUnmockedOffline(DocumentReceipt, 'find')) {
+      const q = DocumentReceipt.find({ documentId: document._id, status: 'attached' });
+      attachedNumbers =
+        typeof q?.distinct === 'function'
+          ? await q.distinct('receiptNumber')
+          : (await q || []).map((r) => r.receiptNumber).filter(Boolean);
+    }
+
+    const filter = { status: { $ne: 'closed' } };
+    if (attachedNumbers.length > 0) {
+      filter.receiptNumber = { $nin: attachedNumbers };
+    }
+    if (year && /^\d{4}$/.test(String(year).trim())) {
+      const y = String(year).trim();
+      filter.diaryDate = {
+        $gte: new Date(`${y}-01-01T00:00:00.000Z`),
+        $lte: new Date(`${y}-12-31T23:59:59.999Z`),
+      };
+    }
+    if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
+      filter.nature = String(nature).trim().toLowerCase();
+    }
+    if (search && String(search).trim()) {
+      const regex = new RegExp(String(search).trim(), 'i');
+      filter.$or = [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }];
+    }
+
+    const [total, receipts] = await Promise.all([
+      Receipt.countDocuments(filter),
+      Receipt.find(filter)
+        .select('nature compNo receiptNumber subject diaryDate receivedDate pageNumber status')
+        .sort({ diaryDate: -1, createdAt: -1 })
+        .skip(skip)
+        .limit(pageSize)
+        .lean(),
+    ]);
+
+    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/documents/:id/receipts/attach-numbers
+ * Attach one or more receipts (by receiptIds) with a required remark using DocumentReceipt.
+ */
+export const attachReceiptNumbersToFile = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { receiptIds, receiptId, remark, remarks, markedAs = '' } = req.body || {};
+
+    const rawIds = receiptIds !== undefined ? receiptIds : receiptId;
+    const ids = [
+      ...new Set(
+        parseStringArray(rawIds)
+          .map((id) => String(id || '').trim())
+          .filter(Boolean)
+      ),
+    ];
+
     if (ids.length === 0) {
       return res.status(400).json({
         success: false,
@@ -3725,106 +3695,11 @@ export const attachReceiptsToFile = async (req, res, next) => {
       });
     }
 
-    const cleanRemarks = String(remarks || '').trim();
-    if (!cleanRemarks) {
-      return res.status(400).json({
-        success: false,
-        message: 'Attachment remarks are required',
-      });
-    }
-    if (cleanRemarks.length > 1000) {
-      return res.status(400).json({
-        success: false,
-        message: 'Remarks cannot exceed 1000 characters',
-      });
-    }
-
-    const receipts = await Receipt.find({ _id: { $in: ids } });
-    if (receipts.length !== ids.length) {
-      return res.status(404).json({
-        success: false,
-        message: 'One or more receipts were not found',
-      });
-    }
-
-    const conflict = receipts.find(
-      (r) => r.attachedToFileId && r.attachedToFileId.toString() !== document._id.toString()
-    );
-    if (conflict) {
-      return res.status(409).json({
-        success: false,
-        message: `Receipt '${conflict.receiptNumber}' is already attached to another file`,
-      });
-    }
-
-    const now = new Date();
-    const userId = req.user.id || req.user._id;
-    await Receipt.updateMany(
-      { _id: { $in: ids } },
-      {
-        $set: {
-          attachedToFileId: document._id,
-          attachedBy: userId,
-          attachedOn: now,
-          attachmentRemarks: cleanRemarks,
-          markedAs: String(markedAs || '').trim(),
-          status: 'attached',
-        },
-      }
-    );
-
-    const attachedNumbers = receipts.map((r) => r.receiptNumber).filter(Boolean).join(', ');
-    await recordDocumentLog({
-      fileId: document._id,
-      fileNumber: document.fileNumber || '',
-      user: req.user,
-      action: 'Receipts Attached',
-      details: `Attached receipt(s) [${attachedNumbers}] to file by ${req.user.name || req.user.email}. Remarks: ${cleanRemarks}`,
-      req,
-    });
-
-    const updatedReceipts = await Receipt.find({ _id: { $in: ids } }).lean();
-
-    res.status(200).json({
-      success: true,
-      message: `${ids.length} receipt(s) attached to file successfully`,
-      data: updatedReceipts,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * POST /api/documents/:id/receipts/attach-numbers
- * Attach one or more receipt numbers with a required remark using dedicated DocumentReceipt model.
- */
-export const attachReceiptNumbersToFile = async (req, res, next) => {
-  try {
-    const document = req.document;
-    const { receiptNumbers, receiptNumber, remark, remarks, markedAs = '' } = req.body || {};
-
-    const rawNumbers = receiptNumbers !== undefined ? receiptNumbers : receiptNumber;
-    const numbers = [
-      ...new Set(
-        parseStringArray(rawNumbers)
-          .map((n) => String(n || '').trim().toUpperCase())
-          .filter(Boolean)
-      ),
-    ];
-
-    if (numbers.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'At least one receiptNumber is required in receiptNumbers',
-      });
-    }
-
     const cleanRemark = String(remark !== undefined ? remark : remarks || '').trim();
     if (!cleanRemark) {
       return res.status(400).json({
         success: false,
-        message: 'Remark is required when attaching receipt numbers',
+        message: 'Remark is required when attaching receipts',
       });
     }
     if (cleanRemark.length > 1000) {
@@ -3834,9 +3709,29 @@ export const attachReceiptNumbersToFile = async (req, res, next) => {
       });
     }
 
+    const matchedReceipts = (await Receipt.find({ _id: { $in: ids } })) || [];
+    if (matchedReceipts.length !== ids.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'One or more receipts were not found',
+      });
+    }
+
+    const conflict = matchedReceipts.find(
+      (r) => r.attachedToFileId && r.attachedToFileId.toString() !== document._id.toString()
+    );
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Receipt '${conflict.receiptNumber}' is already attached to another file`,
+      });
+    }
+
+    const allNumbers = matchedReceipts.map((r) => String(r.receiptNumber || r._id).trim().toUpperCase());
+
     const existingAttachments = await DocumentReceipt.find({
       documentId: document._id,
-      receiptNumber: { $in: numbers },
+      receiptNumber: { $in: allNumbers },
       status: 'attached',
     });
 
@@ -3844,43 +3739,33 @@ export const attachReceiptNumbersToFile = async (req, res, next) => {
       const dupList = existingAttachments.map((a) => a.receiptNumber).join(', ');
       return res.status(409).json({
         success: false,
-        message: `Receipt number(s) already attached to this file: ${dupList}`,
+        message: `Receipt(s) already attached to this file: ${dupList}`,
       });
     }
-
-    const matchedReceipts = !isUnmockedOffline(Receipt, 'find')
-      ? await Receipt.find({ receiptNumber: { $in: numbers } })
-      : [];
-    const receiptByNumber = new Map(
-      (matchedReceipts || []).map((r) => [String(r.receiptNumber || '').toUpperCase(), r])
-    );
 
     const now = new Date();
     const userId = req.user.id || req.user._id;
     const cleanMarkedAs = String(markedAs || '').trim();
 
-    const attachmentPayloads = numbers.map((num) => {
-      const matched = receiptByNumber.get(num);
-      return {
-        documentId: document._id,
-        receiptId: matched?._id || null,
-        receiptNumber: num,
-        remark: cleanRemark,
-        markedAs: cleanMarkedAs,
-        attachedBy: userId,
-        attachedOn: now,
-        status: 'attached',
-      };
-    });
+    const attachmentPayloads = matchedReceipts.map((r) => ({
+      documentId: document._id,
+      receiptId: r._id,
+      receiptNumber: String(r.receiptNumber || r._id).trim().toUpperCase(),
+      remark: cleanRemark,
+      markedAs: cleanMarkedAs,
+      attachedBy: userId,
+      attachedOn: now,
+      status: 'attached',
+    }));
 
     const createdAttachments = await DocumentReceipt.insertMany(attachmentPayloads);
 
-    const unattachedMatchedIds = (matchedReceipts || [])
-      .filter((r) => !r.attachedToFileId)
+    const syncIds = matchedReceipts
+      .filter((r) => !r.attachedToFileId || r.attachedToFileId.toString() === document._id.toString())
       .map((r) => r._id);
-    if (unattachedMatchedIds.length > 0 && !isUnmockedOffline(Receipt, 'updateMany')) {
+    if (syncIds.length > 0 && !isUnmockedOffline(Receipt, 'updateMany')) {
       await Receipt.updateMany(
-        { _id: { $in: unattachedMatchedIds } },
+        { _id: { $in: syncIds } },
         {
           $set: {
             attachedToFileId: document._id,
@@ -3899,13 +3784,13 @@ export const attachReceiptNumbersToFile = async (req, res, next) => {
       fileNumber: document.fileNumber || '',
       user: req.user,
       action: 'Receipt Numbers Attached',
-      details: `Attached receipt number(s) [${numbers.join(', ')}] to file by ${req.user.name || req.user.email}. Remark: ${cleanRemark}`,
+      details: `Attached receipt(s) [${allNumbers.join(', ')}] to file by ${req.user.name || req.user.email}. Remark: ${cleanRemark}`,
       req,
     });
 
     res.status(201).json({
       success: true,
-      message: `${numbers.length} receipt number(s) attached to file successfully`,
+      message: `${matchedReceipts.length} receipt(s) attached to file successfully`,
       data: createdAttachments,
     });
   } catch (error) {

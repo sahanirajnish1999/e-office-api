@@ -292,44 +292,98 @@ export const createReceipt = async (req, res, next) => {
   }
 };
 
+const applyCommonReceiptFilters = (filter, { year, nature, mainCategory, status, search } = {}) => {
+  if (year && /^\d{4}$/.test(String(year).trim())) {
+    const y = String(year).trim();
+    filter.diaryDate = {
+      $gte: new Date(`${y}-01-01T00:00:00.000Z`),
+      $lte: new Date(`${y}-12-31T23:59:59.999Z`),
+    };
+  }
+  if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
+    filter.nature = String(nature).trim().toLowerCase();
+  }
+  if (mainCategory) {
+    filter.mainCategory = String(mainCategory).trim();
+  }
+  if (status && ['inbox', 'sent', 'attached', 'closed'].includes(String(status).trim().toLowerCase())) {
+    filter.status = String(status).trim().toLowerCase();
+  }
+  if (search && String(search).trim()) {
+    const regex = new RegExp(String(search).trim(), 'i');
+    filter.$and = filter.$and || [];
+    filter.$and.push({
+      $or: [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }, { number: regex }],
+    });
+  }
+};
+
+const fetchPopulatedReceipts = async (filter, { skip, pageSize, includeMinistry = false }) => {
+  const query = Receipt.find(filter)
+    .populate('departmentId', 'name code')
+    .populate('createdBy', 'name email employeeId')
+    .populate('currentHolderId', 'name email employeeId')
+    .populate('attachedToFileId', 'fileNumber title')
+    .populate('contactDetails')
+    .populate('file');
+  if (includeMinistry) {
+    query.populate('ministryId', 'name code');
+  }
+  const [total, receipts] = await Promise.all([
+    Receipt.countDocuments(filter),
+    query.sort({ diaryDate: -1, createdAt: -1 }).skip(skip).limit(pageSize).lean(),
+  ]);
+  return { total, receipts };
+};
+
 /**
  * GET /api/receipts
- * Search & list receipts (Inbox / Sent / Unattached for Attach Receipt modal / All).
+ * Search & list receipts (scope: inbox | created | sent).
  */
 export const listReceipts = async (req, res, next) => {
   try {
-    const { scope = 'all', year, nature, mainCategory, status, search } = req.query;
+    const { scope, year, nature, mainCategory, status, search } = req.query;
     const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
     const userId = req.user.id || req.user._id;
 
+    const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
+    if (cleanScope && !['inbox', 'created', 'sent'].includes(cleanScope)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent'",
+      });
+    }
+
     const filter = {};
     let ccReceiptIds = [];
-    if (
-      (scope === 'inbox' || scope === 'cc' || req.user.role === 'employee') &&
-      !isUnmockedOffline(ReceiptMovement, 'distinct')
-    ) {
+    let inboxMovedIds = [];
+    if (cleanScope === 'inbox' && !isUnmockedOffline(ReceiptMovement, 'distinct')) {
+      [inboxMovedIds, ccReceiptIds] = await Promise.all([
+        ReceiptMovement.distinct('receiptId', { toUserId: userId }),
+        ReceiptMovement.distinct('receiptId', { ccUsers: userId }),
+      ]);
+    } else if (req.user.role === 'employee' && !isUnmockedOffline(ReceiptMovement, 'distinct')) {
       ccReceiptIds = await ReceiptMovement.distinct('receiptId', { ccUsers: userId });
     }
 
-    if (scope === 'inbox') {
+    if (cleanScope === 'inbox') {
       filter.$and = filter.$and || [];
       filter.$and.push({
         $or: [
-          { currentHolderId: userId },
+          { _id: { $in: inboxMovedIds }, currentHolderId: userId },
           ...(ccReceiptIds.length > 0 ? [{ _id: { $in: ccReceiptIds } }] : []),
         ],
       });
       filter.status = { $in: ['inbox', 'sent'] };
-    } else if (scope === 'cc') {
-      filter._id = { $in: ccReceiptIds };
-    } else if (scope === 'sent') {
+    } else if (cleanScope === 'created') {
+      filter.$and = filter.$and || [];
+      filter.$and.push({ createdBy: userId });
+    } else if (cleanScope === 'sent') {
       const sentIds = isUnmockedOffline(ReceiptMovement, 'distinct')
         ? []
         : await ReceiptMovement.distinct('receiptId', { fromUserId: userId });
-      filter._id = { $in: sentIds };
-    } else if (scope === 'unattached') {
-      filter.attachedToFileId = null;
-      filter.status = { $ne: 'closed' };
+      filter.$and = filter.$and || [];
+      filter.$and.push({ _id: { $in: sentIds } });
     }
 
     if (req.user.role === 'employee') {
@@ -352,45 +406,9 @@ export const listReceipts = async (req, res, next) => {
       ];
     }
 
-    if (year && /^\d{4}$/.test(String(year).trim())) {
-      const y = String(year).trim();
-      filter.diaryDate = {
-        $gte: new Date(`${y}-01-01T00:00:00.000Z`),
-        $lte: new Date(`${y}-12-31T23:59:59.999Z`),
-      };
-    }
+    applyCommonReceiptFilters(filter, { year, nature, mainCategory, status, search });
 
-    if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
-      filter.nature = String(nature).trim().toLowerCase();
-    }
-    if (mainCategory) {
-      filter.mainCategory = String(mainCategory).trim();
-    }
-    if (status && ['inbox', 'sent', 'attached', 'closed'].includes(String(status).trim().toLowerCase())) {
-      filter.status = String(status).trim().toLowerCase();
-    }
-    if (search && String(search).trim()) {
-      const regex = new RegExp(String(search).trim(), 'i');
-      filter.$and = filter.$and || [];
-      filter.$and.push({
-        $or: [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }, { number: regex }],
-      });
-    }
-
-    const [total, receipts] = await Promise.all([
-      Receipt.countDocuments(filter),
-      Receipt.find(filter)
-        .populate('departmentId', 'name code')
-        .populate('createdBy', 'name email employeeId')
-        .populate('currentHolderId', 'name email employeeId')
-        .populate('attachedToFileId', 'fileNumber title')
-        .populate('contactDetails')
-        .populate('file')
-        .sort({ diaryDate: -1, createdAt: -1 })
-        .skip(skip)
-        .limit(pageSize)
-        .lean(),
-    ]);
+    const { total, receipts } = await fetchPopulatedReceipts(filter, { skip, pageSize });
 
     const ccIdSet = new Set(ccReceiptIds.map((rid) => rid.toString()));
     const annotated = receipts.map((r) => {
@@ -403,6 +421,93 @@ export const listReceipts = async (req, res, next) => {
     });
 
     res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: annotated }));
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/receipts/admin
+ * Single admin endpoint for Super Admin, Ministry Admin, and Department Admin to list all receipts in their role scope.
+ */
+export const listAdminReceipts = async (req, res, next) => {
+  try {
+    const role = req.user?.role;
+    if (!['super_admin', 'ministry_admin', 'department_admin'].includes(role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only Super Admin, Ministry Admin, or Department Admin can access admin receipts',
+      });
+    }
+
+    const { ministryId, departmentId } = req.query;
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+    const userId = req.user.id || req.user._id;
+    const filter = {};
+
+    if (role === 'super_admin') {
+      if (ministryId) {
+        if (!isValidObjectId(ministryId)) {
+          return res.status(400).json({ success: false, message: 'Invalid ministryId format' });
+        }
+        filter.ministryId = ministryId;
+      }
+      if (departmentId) {
+        if (!isValidObjectId(departmentId)) {
+          return res.status(400).json({ success: false, message: 'Invalid departmentId format' });
+        }
+        filter.departmentId = departmentId;
+      }
+    } else if (role === 'ministry_admin') {
+      if (!req.user.ministryId) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Ministry Admin is not assigned to any ministry',
+        });
+      }
+      const ministryDeptIds = isUnmockedOffline(Department, 'find')
+        ? []
+        : await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
+
+      if (departmentId) {
+        if (!isValidObjectId(departmentId)) {
+          return res.status(400).json({ success: false, message: 'Invalid departmentId format' });
+        }
+        if (
+          ministryDeptIds.length > 0 &&
+          !ministryDeptIds.some((id) => id.toString() === departmentId.toString())
+        ) {
+          return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+        }
+        filter.departmentId = departmentId;
+      } else {
+        filter.$or = [
+          { ministryId: req.user.ministryId },
+          ...(ministryDeptIds.length > 0 ? [{ departmentId: { $in: ministryDeptIds } }] : []),
+        ];
+      }
+    } else if (role === 'department_admin') {
+      if (!req.user.departmentId) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Department Admin is not assigned to any department',
+        });
+      }
+      filter.$or = [
+        { departmentId: req.user.departmentId },
+        { currentHolderId: userId },
+        { createdBy: userId },
+      ];
+    }
+
+    applyCommonReceiptFilters(filter, req.query);
+    const { total, receipts } = await fetchPopulatedReceipts(filter, {
+      skip,
+      pageSize,
+      includeMinistry: true,
+    });
+
+    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
   } catch (error) {
     next(error);
   }

@@ -121,6 +121,11 @@ const documentForwardSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    receiveRemarks: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     isPhysicalFileReceived: {
       type: Boolean,
       default: false,
