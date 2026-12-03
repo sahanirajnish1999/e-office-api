@@ -217,7 +217,7 @@ export const createReceipt = async (req, res, next) => {
       ministryId: dept.ministryId || req.user.ministryId || null,
       createdBy: userId,
       currentHolderId: forwardTargetUser ? forwardTargetUser._id : userId,
-      status: forwardTargetUser ? 'sent' : 'inbox',
+      status: forwardTargetUser ? 'sent' : 'created',
     });
 
     let createdFile = null;
@@ -306,7 +306,7 @@ const applyCommonReceiptFilters = (filter, { year, nature, mainCategory, status,
   if (mainCategory) {
     filter.mainCategory = String(mainCategory).trim();
   }
-  if (status && ['inbox', 'sent', 'attached', 'closed'].includes(String(status).trim().toLowerCase())) {
+  if (status && ['created', 'inbox', 'sent', 'attached', 'closed'].includes(String(status).trim().toLowerCase())) {
     filter.status = String(status).trim().toLowerCase();
   }
   if (search && String(search).trim()) {
@@ -318,22 +318,142 @@ const applyCommonReceiptFilters = (filter, { year, nature, mainCategory, status,
   }
 };
 
-const fetchPopulatedReceipts = async (filter, { skip, pageSize, includeMinistry = false }) => {
-  const query = Receipt.find(filter)
-    .populate('departmentId', 'name code')
-    .populate('createdBy', 'name email employeeId')
-    .populate('currentHolderId', 'name email employeeId')
-    .populate('attachedToFileId', 'fileNumber title')
-    .populate('contactDetails')
-    .populate('file');
-  if (includeMinistry) {
-    query.populate('ministryId', 'name code');
+const toObjId = (val) => (val && isValidObjectId(val) ? new mongoose.Types.ObjectId(val) : val);
+
+const buildReceiptPopulationLookups = ({ includeMinistry = false, includeAttachedSubject = false } = {}) => [
+  {
+    $lookup: {
+      from: 'departments',
+      localField: 'departmentId',
+      foreignField: '_id',
+      pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+      as: 'departmentId',
+    },
+  },
+  { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
+  ...(includeMinistry
+    ? [
+        {
+          $lookup: {
+            from: 'ministries',
+            localField: 'ministryId',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+            as: 'ministryId',
+          },
+        },
+        { $unwind: { path: '$ministryId', preserveNullAndEmptyArrays: true } },
+      ]
+    : []),
+  {
+    $lookup: {
+      from: 'users',
+      localField: 'createdBy',
+      foreignField: '_id',
+      pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+      as: 'createdBy',
+    },
+  },
+  { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+  {
+    $lookup: {
+      from: 'users',
+      localField: 'currentHolderId',
+      foreignField: '_id',
+      pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+      as: 'currentHolderId',
+    },
+  },
+  { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
+  {
+    $lookup: {
+      from: 'documents',
+      localField: 'attachedToFileId',
+      foreignField: '_id',
+      pipeline: [
+        {
+          $project: {
+            _id: 1,
+            fileNumber: 1,
+            title: 1,
+            ...(includeAttachedSubject ? { subject: 1 } : {}),
+          },
+        },
+      ],
+      as: 'attachedToFileId',
+    },
+  },
+  { $unwind: { path: '$attachedToFileId', preserveNullAndEmptyArrays: true } },
+  {
+    $lookup: {
+      from: 'documentcontacts',
+      localField: '_id',
+      foreignField: 'receiptId',
+      pipeline: [{ $limit: 1 }],
+      as: 'contactDetails',
+    },
+  },
+  { $unwind: { path: '$contactDetails', preserveNullAndEmptyArrays: true } },
+  {
+    $lookup: {
+      from: 'receiptfiles',
+      localField: '_id',
+      foreignField: 'receiptId',
+      pipeline: [{ $limit: 1 }],
+      as: 'file',
+    },
+  },
+  { $unwind: { path: '$file', preserveNullAndEmptyArrays: true } },
+];
+
+const buildReceiptFacetStage = ({
+  skip,
+  pageSize,
+  includeMinistry = false,
+  annotateCcRole = false,
+  userObjId = null,
+}) => {
+  const paginatedData = [
+    { $sort: { diaryDate: -1, createdAt: -1 } },
+    { $skip: skip },
+    { $limit: pageSize },
+  ];
+
+  if (annotateCcRole) {
+    paginatedData.push(
+      {
+        $addFields: {
+          _isMainHolder: { $eq: ['$currentHolderId', userObjId] },
+          _isCcMatch: { $in: [true, { $ifNull: ['$_userMovs.isCc', []] }] },
+        },
+      },
+      {
+        $addFields: {
+          isCcCopy: { $and: [{ $not: ['$_isMainHolder'] }, '$_isCcMatch'] },
+          receiptRole: {
+            $cond: [{ $and: [{ $not: ['$_isMainHolder'] }, '$_isCcMatch'] }, 'cc', 'main'],
+          },
+        },
+      }
+    );
   }
-  const [total, receipts] = await Promise.all([
-    Receipt.countDocuments(filter),
-    query.sort({ diaryDate: -1, createdAt: -1 }).skip(skip).limit(pageSize).lean(),
-  ]);
-  return { total, receipts };
+
+  paginatedData.push(...buildReceiptPopulationLookups({ includeMinistry }), {
+    $project: {
+      __v: 0,
+      _userMovs: 0,
+      _isMainHolder: 0,
+      _isCcMatch: 0,
+      _minDept: 0,
+    },
+  });
+
+  return {
+    $facet: {
+      totalCount: [{ $count: 'total' }],
+      paginatedData,
+    },
+  };
 };
 
 /**
@@ -345,6 +465,7 @@ export const listReceipts = async (req, res, next) => {
     const { scope, year, nature, mainCategory, status, search } = req.query;
     const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
     const userId = req.user.id || req.user._id;
+    const userObjId = toObjId(userId);
 
     const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
     if (cleanScope && !['inbox', 'created', 'sent'].includes(cleanScope)) {
@@ -355,70 +476,102 @@ export const listReceipts = async (req, res, next) => {
     }
 
     const filter = {};
-    let ccReceiptIds = [];
-    let inboxMovedIds = [];
-    if (cleanScope === 'inbox' && !isUnmockedOffline(ReceiptMovement, 'distinct')) {
-      [inboxMovedIds, ccReceiptIds] = await Promise.all([
-        ReceiptMovement.distinct('receiptId', { toUserId: userId }),
-        ReceiptMovement.distinct('receiptId', { ccUsers: userId }),
-      ]);
-    } else if (req.user.role === 'employee' && !isUnmockedOffline(ReceiptMovement, 'distinct')) {
-      ccReceiptIds = await ReceiptMovement.distinct('receiptId', { ccUsers: userId });
-    }
-
     if (cleanScope === 'inbox') {
-      filter.$and = filter.$and || [];
-      filter.$and.push({
-        $or: [
-          { _id: { $in: inboxMovedIds }, currentHolderId: userId },
-          ...(ccReceiptIds.length > 0 ? [{ _id: { $in: ccReceiptIds } }] : []),
-        ],
-      });
       filter.status = { $in: ['inbox', 'sent'] };
     } else if (cleanScope === 'created') {
-      filter.$and = filter.$and || [];
-      filter.$and.push({ createdBy: userId });
-    } else if (cleanScope === 'sent') {
-      const sentIds = isUnmockedOffline(ReceiptMovement, 'distinct')
-        ? []
-        : await ReceiptMovement.distinct('receiptId', { fromUserId: userId });
-      filter.$and = filter.$and || [];
-      filter.$and.push({ _id: { $in: sentIds } });
+      filter.createdBy = userObjId;
     }
 
-    if (req.user.role === 'employee') {
+    if (req.user.role === 'department_admin' && req.user.departmentId) {
+      const deptObjId = toObjId(req.user.departmentId);
       filter.$or = [
-        { createdBy: userId },
-        { currentHolderId: userId },
-        ...(ccReceiptIds.length > 0 ? [{ _id: { $in: ccReceiptIds } }] : []),
-      ];
-    } else if (req.user.role === 'department_admin' && req.user.departmentId) {
-      filter.$or = [
-        { departmentId: req.user.departmentId },
-        { currentHolderId: userId },
-        { createdBy: userId },
+        { departmentId: deptObjId },
+        { currentHolderId: userObjId },
+        { createdBy: userObjId },
       ];
     } else if (req.user.role === 'ministry_admin' && req.user.ministryId) {
+      const minObjId = toObjId(req.user.ministryId);
       filter.$or = [
-        { ministryId: req.user.ministryId },
-        { currentHolderId: userId },
-        { createdBy: userId },
+        { ministryId: minObjId },
+        { currentHolderId: userObjId },
+        { createdBy: userObjId },
       ];
     }
 
     applyCommonReceiptFilters(filter, { year, nature, mainCategory, status, search });
 
-    const { total, receipts } = await fetchPopulatedReceipts(filter, { skip, pageSize });
+    const pipeline = [{ $match: filter }];
+    const needMovementLookup =
+      cleanScope === 'inbox' || cleanScope === 'sent' || req.user.role === 'employee';
 
-    const ccIdSet = new Set(ccReceiptIds.map((rid) => rid.toString()));
-    const annotated = receipts.map((r) => {
-      const holderId = r.currentHolderId?._id || r.currentHolderId;
-      const isMainHolder = holderId && holderId.toString() === userId.toString();
-      const isCcCopy = !isMainHolder && r._id && ccIdSet.has(r._id.toString());
-      return isCcCopy
-        ? { ...r, isCcCopy: true, receiptRole: 'cc' }
-        : { ...r, isCcCopy: false, receiptRole: 'main' };
-    });
+    if (needMovementLookup) {
+      pipeline.push({
+        $lookup: {
+          from: 'receiptmovements',
+          let: { receiptId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$receiptId', '$$receiptId'] },
+                $or: [
+                  { toUserId: userObjId },
+                  { fromUserId: userObjId },
+                  { ccUsers: userObjId },
+                ],
+              },
+            },
+            {
+              $project: {
+                _id: 0,
+                isTo: { $eq: ['$toUserId', userObjId] },
+                isFrom: { $eq: ['$fromUserId', userObjId] },
+                isCc: { $in: [userObjId, { $ifNull: ['$ccUsers', []] }] },
+              },
+            },
+          ],
+          as: '_userMovs',
+        },
+      });
+    }
+
+    const postLookupAnd = [];
+    if (cleanScope === 'inbox') {
+      postLookupAnd.push({
+        $or: [
+          { '_userMovs.isTo': true, currentHolderId: userObjId },
+          { '_userMovs.isCc': true },
+        ],
+      });
+    } else if (cleanScope === 'sent') {
+      postLookupAnd.push({ '_userMovs.isFrom': true });
+    }
+
+    if (req.user.role === 'employee') {
+      postLookupAnd.push({
+        $or: [
+          { createdBy: userObjId },
+          { currentHolderId: userObjId },
+          { '_userMovs.isCc': true },
+        ],
+      });
+    }
+
+    if (postLookupAnd.length > 0) {
+      pipeline.push({ $match: postLookupAnd.length === 1 ? postLookupAnd[0] : { $and: postLookupAnd } });
+    }
+
+    pipeline.push(
+      buildReceiptFacetStage({
+        skip,
+        pageSize,
+        annotateCcRole: true,
+        userObjId,
+      })
+    );
+
+    const [result] = await Receipt.aggregate(pipeline);
+    const total = result?.totalCount?.[0]?.total || 0;
+    const annotated = result?.paginatedData || [];
 
     res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: annotated }));
   } catch (error) {
@@ -442,21 +595,22 @@ export const listAdminReceipts = async (req, res, next) => {
 
     const { ministryId, departmentId } = req.query;
     const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
-    const userId = req.user.id || req.user._id;
+    const userObjId = toObjId(req.user.id || req.user._id);
     const filter = {};
+    const postStages = [];
 
     if (role === 'super_admin') {
       if (ministryId) {
         if (!isValidObjectId(ministryId)) {
           return res.status(400).json({ success: false, message: 'Invalid ministryId format' });
         }
-        filter.ministryId = ministryId;
+        filter.ministryId = toObjId(ministryId);
       }
       if (departmentId) {
         if (!isValidObjectId(departmentId)) {
           return res.status(400).json({ success: false, message: 'Invalid departmentId format' });
         }
-        filter.departmentId = departmentId;
+        filter.departmentId = toObjId(departmentId);
       }
     } else if (role === 'ministry_admin') {
       if (!req.user.ministryId) {
@@ -465,27 +619,34 @@ export const listAdminReceipts = async (req, res, next) => {
           message: 'Forbidden: Ministry Admin is not assigned to any ministry',
         });
       }
-      const ministryDeptIds = isUnmockedOffline(Department, 'find')
-        ? []
-        : await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
+      const userMinistryObjId = toObjId(req.user.ministryId);
 
       if (departmentId) {
         if (!isValidObjectId(departmentId)) {
           return res.status(400).json({ success: false, message: 'Invalid departmentId format' });
         }
-        if (
-          ministryDeptIds.length > 0 &&
-          !ministryDeptIds.some((id) => id.toString() === departmentId.toString())
-        ) {
-          return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
-        }
-        filter.departmentId = departmentId;
-      } else {
-        filter.$or = [
-          { ministryId: req.user.ministryId },
-          ...(ministryDeptIds.length > 0 ? [{ departmentId: { $in: ministryDeptIds } }] : []),
-        ];
+        filter.departmentId = toObjId(departmentId);
       }
+
+      postStages.push(
+        {
+          $lookup: {
+            from: 'departments',
+            localField: 'departmentId',
+            foreignField: '_id',
+            pipeline: [
+              { $match: { ministryId: userMinistryObjId } },
+              { $project: { _id: 1 } },
+            ],
+            as: '_minDept',
+          },
+        },
+        {
+          $match: departmentId
+            ? { '_minDept.0': { $exists: true } }
+            : { $or: [{ ministryId: userMinistryObjId }, { '_minDept.0': { $exists: true } }] },
+        }
+      );
     } else if (role === 'department_admin') {
       if (!req.user.departmentId) {
         return res.status(403).json({
@@ -494,18 +655,22 @@ export const listAdminReceipts = async (req, res, next) => {
         });
       }
       filter.$or = [
-        { departmentId: req.user.departmentId },
-        { currentHolderId: userId },
-        { createdBy: userId },
+        { departmentId: toObjId(req.user.departmentId) },
+        { currentHolderId: userObjId },
+        { createdBy: userObjId },
       ];
     }
 
     applyCommonReceiptFilters(filter, req.query);
-    const { total, receipts } = await fetchPopulatedReceipts(filter, {
-      skip,
-      pageSize,
-      includeMinistry: true,
-    });
+
+    const [result] = await Receipt.aggregate([
+      { $match: filter },
+      ...postStages,
+      buildReceiptFacetStage({ skip, pageSize, includeMinistry: true }),
+    ]);
+
+    const total = result?.totalCount?.[0]?.total || 0;
+    const receipts = result?.paginatedData || [];
 
     res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
   } catch (error) {
@@ -523,23 +688,52 @@ export const getReceiptById = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid receipt id' });
     }
 
-    const receipt = await Receipt.findById(id)
-      .populate('departmentId', 'name code')
-      .populate('createdBy', 'name email employeeId')
-      .populate('currentHolderId', 'name email employeeId')
-      .populate('attachedToFileId', 'fileNumber title subject')
-      .populate('contactDetails')
-      .populate('file')
-      .populate({
-        path: 'movements',
-        options: { sort: { sentAt: -1 } },
-        populate: [
-          { path: 'fromUserId', select: 'name email employeeId' },
-          { path: 'toUserId', select: 'name email employeeId' },
-          { path: 'ccUsers', select: 'name email employeeId designation' },
-        ],
-      })
-      .lean();
+    const [receipt] = await Receipt.aggregate([
+      { $match: { _id: toObjId(id) } },
+      { $limit: 1 },
+      ...buildReceiptPopulationLookups({ includeAttachedSubject: true }),
+      {
+        $lookup: {
+          from: 'receiptmovements',
+          let: { receiptId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $eq: ['$receiptId', '$$receiptId'] } } },
+            { $sort: { sentAt: -1 } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'fromUserId',
+                foreignField: '_id',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+                as: 'fromUserId',
+              },
+            },
+            { $unwind: { path: '$fromUserId', preserveNullAndEmptyArrays: true } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'toUserId',
+                foreignField: '_id',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+                as: 'toUserId',
+              },
+            },
+            { $unwind: { path: '$toUserId', preserveNullAndEmptyArrays: true } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'ccUsers',
+                foreignField: '_id',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1, designation: 1 } }],
+                as: 'ccUsers',
+              },
+            },
+          ],
+          as: 'movements',
+        },
+      },
+      { $project: { __v: 0 } },
+    ]);
 
     if (!receipt) {
       return res.status(404).json({ success: false, message: 'Receipt not found' });
@@ -648,23 +842,24 @@ export const forwardReceipt = async (req, res, next) => {
     await receipt.save();
 
     const notifPriority = toNotificationPriority(chosenPriority);
-    await Notification.create({
-      title: `Receipt Forwarded: ${receipt.receiptNumber}`,
-      message: `Receipt "${receipt.subject}" forwarded to you by ${req.user.name || req.user.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
-      fileReferenceNumber: receipt.receiptNumber,
-      priority: notifPriority,
-      broadcast: 'specific_user',
-      targetUser: targetUser._id,
-      targetEmployeeId: targetUser.employeeId || '',
-      createdBy: userId,
-      classification: 'Workflow Directive',
-      status: 'active',
-    }).catch((err) => console.warn('Warning creating forward receipt notification:', err.message));
-
-    for (const ccUser of ccResult.users) {
-      await Notification.create({
+    const senderName = req.user.name || req.user.email;
+    const remarksSuffix = cleanRemarks ? ` Remarks: ${cleanRemarks}` : '';
+    const notifPayloads = [
+      {
+        title: `Receipt Forwarded: ${receipt.receiptNumber}`,
+        message: `Receipt "${receipt.subject}" forwarded to you by ${senderName}.${remarksSuffix}`,
+        fileReferenceNumber: receipt.receiptNumber,
+        priority: notifPriority,
+        broadcast: 'specific_user',
+        targetUser: targetUser._id,
+        targetEmployeeId: targetUser.employeeId || '',
+        createdBy: userId,
+        classification: 'Workflow Directive',
+        status: 'active',
+      },
+      ...ccResult.users.map((ccUser) => ({
         title: `CC Receipt Forwarded: ${receipt.receiptNumber}`,
-        message: `You were CC'd on receipt "${receipt.subject}" forwarded to ${targetUser.name} by ${req.user.name || req.user.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
+        message: `You were CC'd on receipt "${receipt.subject}" forwarded to ${targetUser.name} by ${senderName}.${remarksSuffix}`,
         fileReferenceNumber: receipt.receiptNumber,
         priority: notifPriority,
         broadcast: 'specific_user',
@@ -673,8 +868,12 @@ export const forwardReceipt = async (req, res, next) => {
         createdBy: userId,
         classification: 'Workflow Directive',
         status: 'active',
-      }).catch((err) => console.warn('Warning creating CC receipt notification:', err.message));
-    }
+      })),
+    ];
+
+    await Notification.insertMany(notifPayloads, { ordered: false }).catch((err) =>
+      console.warn('Warning creating receipt forward notifications:', err.message)
+    );
 
     const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
     if (movement) {
@@ -758,7 +957,9 @@ export const createFileFromReceipt = async (req, res, next) => {
       });
     }
 
-    const dept = await Department.findById(receipt.departmentId);
+    const deptQuery = Department.findById(receipt.departmentId);
+    const selectedDeptQuery = typeof deptQuery?.select === 'function' ? deptQuery.select('_id code') : deptQuery;
+    const dept = typeof selectedDeptQuery?.lean === 'function' ? await selectedDeptQuery.lean() : await selectedDeptQuery;
     if (!dept) {
       return res.status(404).json({ success: false, message: 'Department not found' });
     }

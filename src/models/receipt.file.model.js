@@ -45,6 +45,7 @@ const receiptFileSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
     toJSON: {
       virtuals: true,

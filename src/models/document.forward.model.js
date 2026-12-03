@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { VALID_PRIORITIES, VALID_FORWARD_ACTIONS, VALID_ACCESS_CONTROLS } from '../config/enums.js';
 
 const documentForwardSchema = new mongoose.Schema(
   {
@@ -38,12 +39,12 @@ const documentForwardSchema = new mongoose.Schema(
     },
     priority: {
       type: String,
-      enum: ['routine', 'urgent', 'immediate', 'most_immediate', 'out_today'],
+      enum: VALID_PRIORITIES,
       default: 'routine',
     },
     action: {
       type: String,
-      enum: ['', 'approval_for_closure', 'approved', 'approved_for_closure', 'for_approval', 'forward'],
+      enum: ['', ...VALID_FORWARD_ACTIONS],
       default: '',
       index: true,
     },
@@ -63,7 +64,7 @@ const documentForwardSchema = new mongoose.Schema(
     ],
     accessControl: {
       type: String,
-      enum: ['general', 'restricted', 'confidential', 'secret'],
+      enum: VALID_ACCESS_CONTROLS,
       default: 'general',
     },
     remarks: {

@@ -234,7 +234,6 @@ export const listEmployees = async (req, res, next) => {
             { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
                 joinedDate: '$createdAt',
                 lastActiveTime: '$lastActiveAt',
               },

@@ -120,6 +120,7 @@ const userSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
     toJSON: {
       virtuals: true,
@@ -174,6 +175,7 @@ userSchema.methods.createPasswordResetToken = function () {
 
 // Indexes for fast lookups and aggregations
 userSchema.index({ departmentId: 1, role: 1 });
+userSchema.index({ isActive: 1, name: 1 });
 userSchema.index(
   { phone: 1 },
   {

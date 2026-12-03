@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { REVIEW_STATUSES } from '../config/enums.js';
 
 const emailRequestSchema = new mongoose.Schema(
   {
@@ -30,7 +31,7 @@ const emailRequestSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['pending', 'approved', 'rejected'],
+      enum: REVIEW_STATUSES,
       default: 'pending',
     },
     reviewedBy: {

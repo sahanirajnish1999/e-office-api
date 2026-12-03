@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { REVIEW_STATUSES_SHORT } from '../config/enums.js';
 
 const documentSignatureSchema = new mongoose.Schema(
   {
@@ -32,7 +33,7 @@ const documentSignatureSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['pending', 'approve', 'reject'],
+      enum: REVIEW_STATUSES_SHORT,
       default: 'pending',
       index: true,
     },
@@ -58,6 +59,7 @@ const documentSignatureSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
   }
 );

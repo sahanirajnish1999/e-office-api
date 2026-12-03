@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { VALID_NATURES } from '../config/enums.js';
 
 const receiptSchema = new mongoose.Schema(
   {
@@ -18,7 +19,7 @@ const receiptSchema = new mongoose.Schema(
     },
     nature: {
       type: String,
-      enum: ['electronic', 'physical'],
+      enum: VALID_NATURES,
       default: 'electronic',
       lowercase: true,
       trim: true,
@@ -154,12 +155,13 @@ const receiptSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: ['inbox', 'sent', 'attached', 'closed'],
-      default: 'inbox',
+      enum: ['created', 'inbox', 'sent', 'attached', 'closed'],
+      default: 'created',
       index: true,
     },
   },
   {
+    id: false,
     timestamps: true,
     toJSON: {
       virtuals: true,

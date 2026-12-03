@@ -32,6 +32,7 @@ const notificationReadSchema = new mongoose.Schema(
 
 // Compound unique index: guarantees a user can only record a read receipt once per notification
 notificationReadSchema.index({ notificationId: 1, userId: 1 }, { unique: true });
+notificationReadSchema.index({ userId: 1, notificationId: 1 });
 
 export const NotificationRead = mongoose.model('NotificationRead', notificationReadSchema);
 export default NotificationRead;

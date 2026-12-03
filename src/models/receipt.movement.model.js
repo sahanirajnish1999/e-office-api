@@ -71,6 +71,7 @@ const receiptMovementSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
     toJSON: {
       virtuals: true,
@@ -84,6 +85,9 @@ const receiptMovementSchema = new mongoose.Schema(
 );
 
 receiptMovementSchema.index({ receiptId: 1, sentAt: -1 });
+receiptMovementSchema.index({ receiptId: 1, ccUsers: 1 });
+receiptMovementSchema.index({ receiptId: 1, toUserId: 1, status: 1 });
+receiptMovementSchema.index({ receiptId: 1, fromUserId: 1 });
 receiptMovementSchema.index({ fromUserId: 1, status: 1, sentAt: -1 });
 receiptMovementSchema.index({ toUserId: 1, status: 1, sentAt: -1 });
 receiptMovementSchema.index({ ccUsers: 1, sentAt: -1 });

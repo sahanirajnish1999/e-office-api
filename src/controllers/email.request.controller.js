@@ -103,7 +103,6 @@ export const getMyRequests = async (req, res, next) => {
             { $unwind: { path: '$reviewedBy', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
               },
             },
             {
@@ -173,7 +172,6 @@ export const listAllRequests = async (req, res, next) => {
             { $unwind: { path: '$reviewedBy', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
               },
             },
             {

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { REVIEW_STATUSES } from '../config/enums.js';
 
 const documentReplicaSchema = new mongoose.Schema(
   {
@@ -32,7 +33,7 @@ const documentReplicaSchema = new mongoose.Schema(
     revisedFileUrl: String,
     status: {
       type: String,
-      enum: ['pending', 'approved', 'rejected'],
+      enum: REVIEW_STATUSES,
       default: 'pending',
     },
     reviewedBy: {

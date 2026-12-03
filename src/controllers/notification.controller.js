@@ -672,20 +672,39 @@ export const markAllAsRead = async (req, res, next) => {
     const rawUserId = req.user.id || req.user._id;
     const userId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : rawUserId;
 
-    // Fetch IDs of notifications already read
-    const readIds = await NotificationRead.distinct('notificationId', { userId });
-
-    // Find all active notifications accessible to user that are unread
-    const unreadNotifications = await Notification.find({
-      _id: { $nin: readIds },
-      status: { $ne: 'archived' },
-      $or: [
-        { broadcast: 'global' },
-        { broadcast: 'self', createdBy: userId },
-        { broadcast: 'specific_user', targetUser: userId },
-        { createdBy: userId },
-      ],
-    }).select('_id');
+    // Single-roundtrip aggregation finding active accessible notifications not yet read by this user
+    const unreadNotifications = await Notification.aggregate([
+      {
+        $match: {
+          status: { $ne: 'archived' },
+          $or: [
+            { broadcast: 'global' },
+            { broadcast: 'self', createdBy: userId },
+            { broadcast: 'specific_user', targetUser: userId },
+            { createdBy: userId },
+          ],
+        },
+      },
+      {
+        $lookup: {
+          from: 'notificationreads',
+          let: { notifId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$notificationId', '$$notifId'] },
+                userId,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_read',
+        },
+      },
+      { $match: { '_read.0': { $exists: false } } },
+      { $project: { _id: 1 } },
+    ]);
 
     if (unreadNotifications.length > 0) {
       const docsToInsert = unreadNotifications.map((n) => ({
