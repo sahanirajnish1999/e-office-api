@@ -6467,4 +6467,127 @@ describe('Target User Options (File Forward & Receipt To/CC)', () => {
     Notification.updateMany = origNotifUpdateMany;
     Notification.insertMany = origNotifInsertMany;
   });
+
+  it('auto-marks latest sent movement as received when opened via getReceipts with receiptId and scope=inbox by toUserId', async () => {
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
+    const { getReceipts, recallReceiptForward } = await import('../src/controllers/receipt.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) { statusCode = c; return this; },
+      json(d) { responseData = d; return this; },
+    };
+
+    const receiptId = new mongoose.Types.ObjectId();
+    const movementId = new mongoose.Types.ObjectId();
+    const senderId = new mongoose.Types.ObjectId();
+    const recipientId = new mongoose.Types.ObjectId();
+    const ccId = new mongoose.Types.ObjectId();
+
+    const origAggregate = Receipt.aggregate;
+    const origReceiptUpdateOne = Receipt.updateOne;
+    const origMovFindOneAndUpdate = ReceiptMovement.findOneAndUpdate;
+    const origReceiptFindById = Receipt.findById;
+    const origMovFindOne = ReceiptMovement.findOne;
+
+    let findOneAndUpdateCalls = 0;
+    let receiptUpdateOneCalls = 0;
+    let currentMovStatus = 'sent';
+
+    Receipt.aggregate = async () => [
+      {
+        _id: receiptId,
+        receiptNumber: 'MOR/ENG/2026/R-902',
+        status: 'sent',
+        movements: [
+          {
+            _id: movementId,
+            fromUserId: { _id: senderId, name: 'Sender A' },
+            toUserId: { _id: recipientId, name: 'Recipient B' },
+            ccUsers: [{ _id: ccId, name: 'CC C' }],
+            status: currentMovStatus,
+            receivedAt: null,
+          },
+        ],
+      },
+    ];
+
+    ReceiptMovement.findOneAndUpdate = async (filter, update) => {
+      findOneAndUpdateCalls += 1;
+      assert.strictEqual(filter._id.toString(), movementId.toString());
+      assert.strictEqual(filter.status, 'sent');
+      assert.strictEqual(filter.toUserId.toString(), recipientId.toString());
+      assert.strictEqual(update.$set.status, 'received');
+      currentMovStatus = 'received';
+      return {
+        _id: movementId,
+        status: 'received',
+        receivedAt: update.$set.receivedAt,
+      };
+    };
+
+    Receipt.updateOne = async (filter, update) => {
+      receiptUpdateOneCalls += 1;
+      assert.strictEqual(filter._id.toString(), receiptId.toString());
+      assert.strictEqual(filter.status, 'sent');
+      assert.strictEqual(update.$set.status, 'inbox');
+      return { modifiedCount: 1 };
+    };
+
+    // 1. Non-inbox scope does NOT mark received
+    await getReceipts(
+      { query: { receiptId: receiptId.toString(), scope: 'sent' }, user: { id: recipientId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(findOneAndUpdateCalls, 0);
+
+    // 2. CC / non-recipient opening with scope=inbox does NOT mark received
+    await getReceipts(
+      { query: { receiptId: receiptId.toString(), scope: 'inbox' }, user: { id: ccId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(findOneAndUpdateCalls, 0);
+
+    // 3. Main recipient opening with receiptId + scope=inbox marks received & updates receipt status to inbox
+    await getReceipts(
+      { query: { receiptId: receiptId.toString(), scope: 'inbox' }, user: { id: recipientId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(findOneAndUpdateCalls, 1);
+    assert.strictEqual(receiptUpdateOneCalls, 1);
+    assert.strictEqual(responseData.data.status, 'inbox');
+    assert.strictEqual(responseData.data.movements[0].status, 'received');
+    assert.ok(responseData.data.movements[0].receivedAt instanceof Date);
+
+    // 4. Subsequent recall by sender is blocked because movement is now received
+    Receipt.findById = async () => ({ _id: receiptId, status: 'inbox' });
+    ReceiptMovement.findOne = async () => ({
+      _id: movementId,
+      receiptId,
+      fromUserId: senderId,
+      toUserId: recipientId,
+      status: 'received',
+    });
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: 'too late' }, user: { id: senderId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('already been received'));
+
+    Receipt.aggregate = origAggregate;
+    Receipt.updateOne = origReceiptUpdateOne;
+    ReceiptMovement.findOneAndUpdate = origMovFindOneAndUpdate;
+    Receipt.findById = origReceiptFindById;
+    ReceiptMovement.findOne = origMovFindOne;
+  });
 });
