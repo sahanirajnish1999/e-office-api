@@ -503,29 +503,30 @@ const verifyTargetUserScope = async (requestingUser, targetUserId) => {
 
 /**
  * GET /api/user-status/timeline
- * Paginated chronological break/status history ("TIMELINE" tab). No duplicated summary payload.
+ * Paginated chronological break/status history ("TIMELINE" tab).
+ * Non-employees (super_admin, ministry_admin, department_admin) may pass ?userId=<id> to inspect a target user within role scope.
  */
 export const getUserTimeline = async (req, res, next) => {
   try {
-    const userId = req.user.id || req.user._id;
-    const result = await fetchFormattedTimeline(userId, req.query);
-    if (result.errorStatus) {
-      return res.status(result.errorStatus).json({ success: false, message: result.errorMessage });
+    const requestedUserId = req.query.userId ? String(req.query.userId).trim() : '';
+
+    if (!requestedUserId) {
+      const userId = req.user.id || req.user._id;
+      const result = await fetchFormattedTimeline(userId, req.query);
+      if (result.errorStatus) {
+        return res.status(result.errorStatus).json({ success: false, message: result.errorMessage });
+      }
+      return res.status(200).json(result.paginated);
     }
 
-    res.status(200).json(result.paginated);
-  } catch (error) {
-    next(error);
-  }
-};
+    if (!['super_admin', 'ministry_admin', 'department_admin'].includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: Employees cannot query another user's break timeline",
+      });
+    }
 
-/**
- * GET /api/user-status/users/:userId/timeline
- * Admin endpoint to inspect a specific user's chronological timeline within role scope.
- */
-export const getUserTimelineById = async (req, res, next) => {
-  try {
-    const scope = await verifyTargetUserScope(req.user, req.params.userId);
+    const scope = await verifyTargetUserScope(req.user, requestedUserId);
     if (scope.errorStatus) {
       return res.status(scope.errorStatus).json({ success: false, message: scope.errorMessage });
     }

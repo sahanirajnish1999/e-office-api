@@ -76,6 +76,30 @@ const documentStickySchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    isLocked: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    lockedAt: {
+      type: Date,
+      default: null,
+    },
+    attachmentUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    attachmentName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    attachmentOriginalName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
   },
   {
     timestamps: true,

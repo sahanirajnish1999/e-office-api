@@ -3,7 +3,7 @@ import { User } from '../models/user.model.js';
 import { Department } from '../models/department.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { sendAccountCreatedEmail } from '../utils/mail.util.js';
-import { generateNextEmployeeId } from '../utils/user.util.js';
+import { generateNextEmployeeId, validatePermissionsInput } from '../utils/user.util.js';
 import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
 
 export { generateNextEmployeeId };
@@ -26,6 +26,15 @@ export const createEmployee = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         message: 'Name, email, and password are required',
+      });
+    }
+
+    const permCheck = validatePermissionsInput(permissions);
+    if (!permCheck.valid) {
+      return res.status(permCheck.status).json({
+        success: false,
+        message: permCheck.message,
+        ...(permCheck.validKeys ? { validKeys: permCheck.validKeys } : {}),
       });
     }
 
@@ -142,8 +151,8 @@ export const createEmployee = async (req, res, next) => {
       isAuthorizedOfficer: Boolean(isAuthorizedOfficer),
     };
 
-    if (permissions && typeof permissions === 'object') {
-      employeeData.permissions = permissions;
+    if (permCheck.provided) {
+      employeeData.permissions = permCheck.permissions;
     }
 
     const employee = await User.create(employeeData);

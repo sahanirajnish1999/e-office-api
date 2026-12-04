@@ -11,6 +11,25 @@ const documentSchema = new mongoose.Schema(
       uppercase: true,
       index: true,
     },
+    compNo: {
+      type: String,
+      trim: true,
+      default: '',
+      index: true,
+    },
+    nature: {
+      type: String,
+      enum: ['electronic', 'physical'],
+      default: 'electronic',
+      lowercase: true,
+      trim: true,
+      index: true,
+    },
+    fileType: {
+      type: String,
+      enum: ['non_sfs', 'sfs'],
+      default: 'non_sfs',
+    },
     title: {
       type: String,
       required: [true, 'Document title is required'],
@@ -23,10 +42,27 @@ const documentSchema = new mongoose.Schema(
     },
     priority: {
       type: String,
-      enum: ['routine', 'urgent', 'immediate'],
+      enum: ['routine', 'urgent', 'immediate', 'most_immediate', 'out_today'],
       default: 'routine',
       index: true,
     },
+    openingRemarks: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    previousReferences: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    laterReferences: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
     accessControl: {
       type: String,
       enum: ['general', 'restricted', 'confidential', 'secret'],
@@ -45,39 +81,8 @@ const documentSchema = new mongoose.Schema(
       },
     ],
 
-    // 1.5 Correspondence & Classification Metadata
+    // 1.5 Classification & Language Metadata (e-Office File Create)
     language: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    formsOfCommunication: [
-      {
-        type: String,
-        trim: true,
-      },
-    ],
-    deliveryMode: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    mode: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    number: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    senderType: {
-      type: String,
-      trim: true,
-      default: '',
-    },
-    vip: {
       type: String,
       trim: true,
       default: '',
@@ -146,25 +151,17 @@ const documentSchema = new mongoose.Schema(
       index: true,
     },
 
-    // 4. Official Document Notings
-    notings: [
-      {
-        text: { type: String, required: true, trim: true },
-        author: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-        authorName: { type: String, required: true },
-        isApproved: { type: Boolean, default: false },
-        approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-        approvedByName: String,
-        approvedAt: Date,
-        createdAt: { type: Date, default: Date.now },
-      },
-    ],
-
-    // 7. Ownership, Deletion & Visibility Controls
+    // 5. Ownership, Custody, Deletion & Visibility Controls
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
+    },
+    currentHolderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
     },
     status: {
       type: String,

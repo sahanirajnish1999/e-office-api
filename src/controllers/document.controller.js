@@ -14,90 +14,194 @@ import { DocumentContact } from '../models/document.contact.model.js';
 import { DocumentReplica } from '../models/document.replica.model.js';
 import { VirtualStickyNote } from '../models/virtual.sticky.model.js';
 import { User } from '../models/user.model.js';
-import { DocumentWorkflowStatus } from '../models/document.workflow.status.model.js';
+import { Receipt } from '../models/receipt.model.js';
+import { DocumentReceipt } from '../models/document.receipt.model.js';
 import { Notification } from '../models/notification.model.js';
+import { DOCUMENT_OPTIONS } from '../config/document.options.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
+import { isValidObjectId } from '../utils/validator.util.js';
 import {
-  isValidObjectId,
-  isValidEmail,
-  normalizeEmail,
-  isValidPhone,
-  normalizePhone,
-} from '../utils/validator.util.js';
-import { generateNextFileNumber } from '../utils/document.util.js';
+  generateNextFileNumber,
+  generateNextCompNo,
+  isUnmockedOffline,
+  parseStringArray,
+  parseAndValidateContactDetails,
+  VALID_PRIORITIES,
+  VALID_FORWARD_ACTIONS,
+  normalizePriority,
+  normalizeForwardAction,
+} from '../utils/document.util.js';
 
-const parseAndValidateContactDetails = (body = {}) => {
-  let rawContact = body.contactDetails;
-  if (typeof rawContact === 'string' && rawContact.trim()) {
-    try {
-      rawContact = JSON.parse(rawContact);
-    } catch {
-      return { errorMessage: 'Invalid JSON format in contactDetails' };
+const toNotificationPriority = (p) =>
+  ['routine', 'urgent', 'immediate'].includes(p) ? p : 'immediate';
+
+const lockSentDocumentStickies = async (documentId) => {
+  if (isUnmockedOffline(DocumentSticky, 'updateMany')) return;
+  await DocumentSticky.updateMany(
+    { documentId, color: 'green', isLocked: { $ne: true } },
+    { $set: { isLocked: true, lockedAt: new Date() } }
+  ).catch((err) => {
+    console.warn('Warning locking green stickies on forward:', err.message);
+  });
+};
+
+const notifyForwardRecipients = async ({
+  document,
+  sender,
+  recipientUserId,
+  recipientEmpId = '',
+  intimateTo = [],
+  priority = 'routine',
+  remarks = '',
+}) => {
+  const cleanRemarks = String(remarks || '').trim();
+  const notifPriority = toNotificationPriority(priority);
+  const targets = new Map();
+  if (recipientUserId) {
+    targets.set(recipientUserId.toString(), { userId: recipientUserId, empId: recipientEmpId });
+  }
+  for (const uid of parseStringArray(intimateTo)) {
+    if (isValidObjectId(uid) && !targets.has(uid.toString())) {
+      targets.set(uid.toString(), { userId: uid, empId: '' });
+    }
+  }
+  for (const { userId, empId } of targets.values()) {
+    await Notification.create({
+      title: `File Forwarded: ${document.fileNumber || document.title}`,
+      message: `Document "${document.title}" has been forwarded to you by ${sender.name || sender.email}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
+      fileReferenceNumber: document.fileNumber || '',
+      fileReferenceId: document._id,
+      priority: notifPriority,
+      broadcast: 'specific_user',
+      targetUser: userId,
+      ...(empId ? { targetEmployeeId: empId } : {}),
+      createdBy: sender.id || sender._id,
+      classification: 'Workflow Directive',
+      status: 'active',
+    });
+  }
+};
+
+const resolveFileCreationContext = async ({
+  req,
+  departmentId,
+  fileNumber,
+  compNo,
+  allowDefaultDeptForSuperAdmin = false,
+}) => {
+  let targetDeptId = departmentId;
+  if (req.user.role === 'department_admin') {
+    targetDeptId = req.user.departmentId;
+  } else if (!targetDeptId && allowDefaultDeptForSuperAdmin) {
+    targetDeptId = req.user.departmentId || null;
+    if (!targetDeptId && req.user.role === 'super_admin' && !isUnmockedOffline(Department, 'findOne')) {
+      const defaultDept = await Department.findOne().sort({ createdAt: 1 }).select('_id');
+      if (defaultDept) {
+        targetDeptId = defaultDept._id;
+      }
     }
   }
 
-  const src = rawContact && typeof rawContact === 'object' ? rawContact : body;
-  const pick = (...keys) => {
-    for (const k of keys) {
-      if (src[k] !== undefined && src[k] !== null && String(src[k]).trim() !== '') {
-        return String(src[k]).trim();
-      }
-    }
-    return '';
-  };
-
-  const contactPayload = {
-    designationOrName: pick('designationOrName', 'designation', 'contactName'),
-    organization: pick('organization', 'organisation'),
-    mobile: normalizePhone(pick('mobile', 'mobileNumber')),
-    email: normalizeEmail(pick('email', 'contactEmail')),
-    address: pick('address'),
-    country: pick('country'),
-    state: pick('state'),
-    city: pick('city'),
-    pincode: pick('pincode', 'pinCode'),
-    landline: pick('landline', 'landlineNumber'),
-  };
-
-  if (contactPayload.mobile && !isValidPhone(contactPayload.mobile)) {
+  if (!targetDeptId || !isValidObjectId(targetDeptId)) {
     return {
-      errorMessage:
-        'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+      errorStatus: 400,
+      errorMessage: 'A valid departmentId must be specified for this file',
     };
   }
 
-  if (contactPayload.email && !isValidEmail(contactPayload.email)) {
-    return { errorMessage: 'Please provide a valid contact email address' };
+  const dept = await Department.findById(targetDeptId);
+  if (!dept) {
+    return {
+      errorStatus: 404,
+      errorMessage: 'Target department does not exist',
+    };
   }
 
-  const hasContactData = Object.values(contactPayload).some((v) => v !== '');
-  return { hasContactData, contactPayload };
+  let finalFileNumber = String(fileNumber || '').trim().toUpperCase();
+  if (!finalFileNumber) {
+    finalFileNumber = await generateNextFileNumber(targetDeptId, dept.code);
+  }
+
+  const existingFile = await Document.findOne({ fileNumber: finalFileNumber });
+  if (existingFile) {
+    return {
+      errorStatus: 409,
+      errorMessage: `A document with file number '${finalFileNumber}' already exists`,
+    };
+  }
+
+  const finalCompNo = String(compNo || '').trim() || (await generateNextCompNo(Document));
+  return { dept, targetDeptId, finalFileNumber, finalCompNo };
 };
 
-const parseStringArray = (raw) => {
-  if (!raw) return [];
-  let items = [];
-  if (Array.isArray(raw)) {
-    items = raw;
-  } else if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith('[')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        items = Array.isArray(parsed) ? parsed : [trimmed];
-      } catch {
-        items = trimmed.split(',');
+const finalizeCreatedFile = async ({
+  document,
+  req,
+  targetDeptId,
+  parsedAllowedUsers = [],
+  fallbackFileNumber = '',
+}) => {
+  const userId = req.user.id || req.user._id;
+  const permissionDocs = [
+    {
+      documentId: document._id,
+      userId,
+      departmentId: targetDeptId,
+      permissions: {
+        canView: true,
+        canRemark: true,
+        canSuggestChange: true,
+        canDownload: true,
+        canHighlightDocuments: true,
+        canUseStickyNotes: true,
+        canAddOfficialNoting: true,
+        canApproveNoting: true,
+        canWithdrawFile: true,
+        canDeletePartial: true,
+      },
+      grantedBy: userId,
+    },
+  ];
+
+  if (parsedAllowedUsers.length > 0) {
+    for (const u of parsedAllowedUsers) {
+      if (u.userId && u.userId.toString() !== userId.toString()) {
+        permissionDocs.push({
+          documentId: document._id,
+          userId: u.userId,
+          departmentId: targetDeptId,
+          permissions: {
+            canView: u.permissions?.canView !== undefined ? Boolean(u.permissions.canView) : true,
+            canRemark: u.permissions?.canRemark !== undefined ? Boolean(u.permissions.canRemark) : true,
+            canSuggestChange: u.permissions?.canSuggestChange !== undefined ? Boolean(u.permissions.canSuggestChange) : true,
+            canDownload: u.permissions?.canDownload !== undefined ? Boolean(u.permissions.canDownload) : true,
+            canHighlightDocuments: u.permissions?.canHighlightDocuments !== undefined ? Boolean(u.permissions.canHighlightDocuments) : true,
+            canUseStickyNotes: u.permissions?.canUseStickyNotes !== undefined ? Boolean(u.permissions.canUseStickyNotes) : true,
+            canAddOfficialNoting: Boolean(u.permissions?.canAddOfficialNoting),
+            canApproveNoting: Boolean(u.permissions?.canApproveNoting),
+            canWithdrawFile: Boolean(u.permissions?.canWithdrawFile),
+            canDeletePartial: Boolean(u.permissions?.canDeletePartial),
+          },
+          grantedBy: userId,
+        });
       }
-    } else if (trimmed.includes(',')) {
-      items = trimmed.split(',');
-    } else {
-      items = [trimmed];
     }
   }
-  return [...new Set(items.map((v) => String(v || '').trim()).filter(Boolean))];
+
+  await DocumentPermission.insertMany(permissionDocs, { ordered: false }).catch((err) => {
+    console.warn('Some duplicate permission grants skipped:', err.message);
+  });
+
+  await recordDocumentLog({
+    fileId: document._id,
+    fileNumber: document.fileNumber || fallbackFileNumber || '',
+    user: req.user,
+    action: 'File Created',
+    details: `Created electronic file ${document.fileNumber || document.title}: ${document.subject || ''}`,
+    req,
+  });
 };
 
 /**
@@ -119,10 +223,14 @@ export const createDocument = async (req, res, next) => {
 
     const {
       fileNumber,
+      compNo,
+      nature,
+      fileType,
       title,
       fileTitle,
       subject,
       fileSubject,
+      description,
       priority,
       filePriority,
       accessControl,
@@ -130,6 +238,11 @@ export const createDocument = async (req, res, next) => {
       registrationDate,
       fileDate,
       highlights,
+      remarks,
+      remark,
+      openingRemarks,
+      previousReferences,
+      laterReferences,
       departmentId,
       allowedUsers,
       topHeadline,
@@ -140,15 +253,6 @@ export const createDocument = async (req, res, next) => {
       pageNumber,
       filePageNumber,
       language,
-      formsOfCommunication,
-      forms_of_communication,
-      deliveryMode,
-      delivery_mode,
-      mode,
-      number,
-      senderType,
-      sender_type,
-      vip,
       mainCategory,
       main_category,
       subCategory,
@@ -156,31 +260,39 @@ export const createDocument = async (req, res, next) => {
     } = req.body;
 
     const finalPageNumber = parseInt(pageNumber || filePageNumber || 1, 10) || 1;
-    const finalTitle = (title || fileTitle || '').trim();
-    const finalSubject = (subject || fileSubject || '').trim();
-    const finalRegistrationDate = registrationDate || fileDate;
+    const finalSubject = (subject || fileSubject || description || title || fileTitle || '').trim();
+    const finalTitle = (title || fileTitle || finalSubject).trim();
+    const finalRegistrationDate = registrationDate || fileDate || new Date();
 
     if (!finalTitle || !finalSubject) {
       return res.status(400).json({
         success: false,
-        message: 'File title and subject are required fields',
-      });
-    }
-
-    if (!finalRegistrationDate) {
-      return res.status(400).json({
-        success: false,
-        message: 'registrationDate must be chosen manually (e.g., 2026-11-17)',
+        message: 'File subject or description is required',
       });
     }
 
     // Validate priority
-    const validPriorities = ['routine', 'urgent', 'immediate'];
-    const chosenPriority = (priority || filePriority || 'routine').toLowerCase();
-    if (!validPriorities.includes(chosenPriority)) {
+    const chosenPriority = normalizePriority(priority || filePriority || 'routine');
+    if (!chosenPriority) {
       return res.status(400).json({
         success: false,
-        message: `Invalid priority '${chosenPriority}'. Allowed options: ${validPriorities.join(', ')}`,
+        message: `Invalid priority '${priority || filePriority}'. Allowed options: ${VALID_PRIORITIES.join(', ')}`,
+      });
+    }
+
+    const chosenNature = String(nature || 'electronic').toLowerCase().trim();
+    if (!['electronic', 'physical'].includes(chosenNature)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid nature. Allowed options: 'electronic', 'physical'",
+      });
+    }
+
+    const chosenFileType = (fileType || 'non_sfs').toLowerCase().trim();
+    if (!['non_sfs', 'sfs'].includes(chosenFileType)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid fileType. Allowed options: 'non_sfs', 'sfs'",
       });
     }
 
@@ -194,61 +306,26 @@ export const createDocument = async (req, res, next) => {
       });
     }
 
-    const { hasContactData, contactPayload, errorMessage: contactError } =
-      parseAndValidateContactDetails(req.body);
-    if (contactError) {
-      return res.status(400).json({
+    const ctx = await resolveFileCreationContext({
+      req,
+      departmentId,
+      fileNumber,
+      compNo,
+      allowDefaultDeptForSuperAdmin: true,
+    });
+    if (ctx.errorStatus) {
+      return res.status(ctx.errorStatus).json({
         success: false,
-        message: contactError,
+        message: ctx.errorMessage,
       });
     }
+    const { targetDeptId, finalFileNumber, finalCompNo } = ctx;
 
-    // Determine target department (resolved early so dept.code is available for file number generation)
-    let targetDeptId = departmentId;
-    if (req.user.role === 'department_admin') {
-      targetDeptId = req.user.departmentId;
-    }
-
-    if (!targetDeptId || !isValidObjectId(targetDeptId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'A valid departmentId must be specified for this file',
-      });
-    }
-
-    const dept = await Department.findById(targetDeptId);
-    if (!dept) {
-      return res.status(404).json({
-        success: false,
-        message: 'Target department does not exist',
-      });
-    }
-
-    // Auto-generate fileNumber if not provided by caller
-    let finalFileNumber = (fileNumber || '').trim().toUpperCase();
-    if (!finalFileNumber) {
-      finalFileNumber = await generateNextFileNumber(targetDeptId, dept.code);
-    }
-
-    // Check if fileNumber already exists (guards both manual and auto-generated values)
-    const existingFile = await Document.findOne({ fileNumber: finalFileNumber });
-    if (existingFile) {
-      return res.status(409).json({
-        success: false,
-        message: `A document with file number '${finalFileNumber}' already exists`,
-      });
-    }
-
-    // Parse highlights and formsOfCommunication (supports JSON array, comma-separated, or array)
+    // Parse highlights, references, and classification
     const parsedHighlights = parseStringArray(highlights);
-    const parsedFormsOfCommunication = parseStringArray(
-      formsOfCommunication !== undefined ? formsOfCommunication : forms_of_communication
-    );
+    const parsedPreviousReferences = parseStringArray(previousReferences);
+    const parsedLaterReferences = parseStringArray(laterReferences);
     const cleanLanguage = String(language || '').trim();
-    const cleanDeliveryMode = String(deliveryMode || delivery_mode || '').trim();
-    const cleanMode = String(mode || '').trim();
-    const cleanSenderType = String(senderType || sender_type || '').trim();
-    const cleanVip = String(vip ?? '').trim();
     const cleanMainCategory = String(mainCategory || main_category || '').trim();
     const cleanSubCategory = String(subCategory || sub_category || '').trim();
 
@@ -324,22 +401,23 @@ export const createDocument = async (req, res, next) => {
     }
 
     // Create Main Document (Stays ultra-lightweight: ~1-2 KB, all file details kept in DocumentFile)
+    const creatorId = req.user.id || req.user._id;
     const document = await Document.create({
       _id: docId,
       fileNumber: finalFileNumber,
+      compNo: finalCompNo,
+      nature: chosenNature,
+      fileType: chosenFileType,
       title: finalTitle,
       subject: finalSubject,
       priority: chosenPriority,
       accessControl: chosenAccess,
       registrationDate: new Date(finalRegistrationDate),
       highlights: parsedHighlights,
+      openingRemarks: String(openingRemarks || remarks || remark || '').trim(),
+      previousReferences: parsedPreviousReferences,
+      laterReferences: parsedLaterReferences,
       language: cleanLanguage,
-      formsOfCommunication: parsedFormsOfCommunication,
-      deliveryMode: cleanDeliveryMode,
-      mode: cleanMode,
-      number: String(number || '').trim(),
-      senderType: cleanSenderType,
-      vip: cleanVip,
       mainCategory: cleanMainCategory,
       subCategory: cleanSubCategory,
       pageNumber: totalDocPages,
@@ -351,81 +429,20 @@ export const createDocument = async (req, res, next) => {
       topOtherDetails: (topOtherDetails || '').trim(),
       footerDetails: (footerDetails || '').trim(),
       departmentId: targetDeptId,
-      createdBy: req.user.id,
+      createdBy: creatorId,
+      currentHolderId: creatorId,
     });
 
-    // Automatically grant creator full owner file access permissions
-    const permissionDocs = [
-      {
-        documentId: document._id,
-        userId: req.user.id,
-        departmentId: targetDeptId,
-        permissions: {
-          canView: true,
-          canRemark: true,
-          canSuggestChange: true,
-          canDownload: true,
-          canHighlightDocuments: true,
-          canUseStickyNotes: true,
-          canAddOfficialNoting: true,
-          canApproveNoting: true,
-          canWithdrawFile: true,
-          canDeletePartial: true,
-        },
-        grantedBy: req.user.id,
-      },
-    ];
-
-    // Bulk insert file access permissions for any additional specified users
-    if (parsedAllowedUsers.length > 0) {
-      for (const u of parsedAllowedUsers) {
-        if (u.userId && u.userId.toString() !== req.user.id.toString()) {
-          permissionDocs.push({
-            documentId: document._id,
-            userId: u.userId,
-            departmentId: targetDeptId,
-            permissions: {
-              canView: u.permissions?.canView !== undefined ? Boolean(u.permissions.canView) : true,
-              canRemark: u.permissions?.canRemark !== undefined ? Boolean(u.permissions.canRemark) : true,
-              canSuggestChange: u.permissions?.canSuggestChange !== undefined ? Boolean(u.permissions.canSuggestChange) : true,
-              canDownload: u.permissions?.canDownload !== undefined ? Boolean(u.permissions.canDownload) : true,
-              canHighlightDocuments: u.permissions?.canHighlightDocuments !== undefined ? Boolean(u.permissions.canHighlightDocuments) : true,
-              canUseStickyNotes: u.permissions?.canUseStickyNotes !== undefined ? Boolean(u.permissions.canUseStickyNotes) : true,
-              canAddOfficialNoting: Boolean(u.permissions?.canAddOfficialNoting),
-              canApproveNoting: Boolean(u.permissions?.canApproveNoting),
-              canWithdrawFile: Boolean(u.permissions?.canWithdrawFile),
-              canDeletePartial: Boolean(u.permissions?.canDeletePartial),
-            },
-            grantedBy: req.user.id,
-          });
-        }
-      }
-    }
-
-    await DocumentPermission.insertMany(permissionDocs, { ordered: false }).catch((err) => {
-      console.warn('Some duplicate permission grants skipped:', err.message);
-    });
-
-    // Record audit log
-    await recordDocumentLog({
-      fileId: document._id,
-      fileNumber: document.fileNumber || fileNumber || '',
-      user: req.user,
-      action: 'File Created',
-      details: `Created electronic file ${document.fileNumber || document.title}: ${document.subject || ''}`,
+    await finalizeCreatedFile({
+      document,
       req,
+      targetDeptId,
+      parsedAllowedUsers,
+      fallbackFileNumber: fileNumber,
     });
 
-    const responseData = document.toObject ? document.toObject() : { ...document._doc };
+    const responseData = document.toObject ? document.toObject() : { ...(document._doc || document) };
     responseData.files = createdDocumentFiles;
-
-    if (hasContactData) {
-      const createdContact = await DocumentContact.create({
-        documentId: document._id,
-        ...contactPayload,
-      });
-      responseData.contactDetails = createdContact;
-    }
 
     res.status(201).json({
       success: true,
@@ -443,19 +460,16 @@ export const createDocument = async (req, res, next) => {
  */
 export const searchAndListDocuments = async (req, res, next) => {
   try {
-    if (req.user?.role !== 'super_admin' && req.user?.role !== 'ministry_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: Only Super Admin or Ministry Admin has permission to search and list documents',
-      });
-    }
-
     const {
+      scope,
       departmentId,
       search,
       subject,
       priority,
       accessControl,
+      nature,
+      fileType,
+      mainCategory,
       fileNumber,
       accessorId,
       dateFrom,
@@ -464,7 +478,23 @@ export const searchAndListDocuments = async (req, res, next) => {
       includeWithdrawn,
     } = req.query;
 
+    const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
+    if (cleanScope && !['inbox', 'sent', 'created'].includes(cleanScope)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created'",
+      });
+    }
+
+    if (!cleanScope && req.user?.role !== 'super_admin' && req.user?.role !== 'ministry_admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only Super Admin or Ministry Admin has permission to search and list documents',
+      });
+    }
+
     const query = {};
+    const andClauses = [];
 
     // 1. Base status filter
     if (includeWithdrawn !== 'true') {
@@ -472,7 +502,8 @@ export const searchAndListDocuments = async (req, res, next) => {
     }
 
     // 2. Role-based scoping
-    const userId = req.user.id;
+    const userId = req.user.id || req.user._id;
+    const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
     const userDeptId = req.user.departmentId;
 
     if (req.user.role === 'super_admin') {
@@ -493,23 +524,28 @@ export const searchAndListDocuments = async (req, res, next) => {
       }
     } else if (req.user.role === 'department_admin') {
       const targetDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
-      const forwardedDocIds = await DocumentForward.distinct('documentId', {
-        targetDepartmentId: targetDeptObjId,
-        isDeletedForDept: false,
-      });
+      const forwardedDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', {
+            targetDepartmentId: targetDeptObjId,
+            isDeletedForDept: false,
+          });
 
-      query.$or = [
-        { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
-        { _id: { $in: forwardedDocIds } },
-      ];
+      andClauses.push({
+        $or: [
+          { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
+          { _id: { $in: forwardedDocIds } },
+        ],
+      });
     } else {
       // Employee scoping
-      const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
       const targetDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
 
-      const userPermittedDocIds = await DocumentPermission.distinct('documentId', {
-        userId: userObjId,
-      });
+      const userPermittedDocIds = isUnmockedOffline(DocumentPermission, 'distinct')
+        ? []
+        : await DocumentPermission.distinct('documentId', {
+            userId: userObjId,
+          });
 
       // Check forwarded files accessible to employee
       const fwdFilter = {
@@ -521,38 +557,83 @@ export const searchAndListDocuments = async (req, res, next) => {
       } else {
         fwdFilter.accessControl = { $in: ['general', 'restricted', 'all_employees'] };
       }
-      const forwardedDocIds = await DocumentForward.distinct('documentId', fwdFilter);
+      const forwardedDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', fwdFilter);
 
       const originDeptAccessList = ['general', 'all_employees', 'department_only'];
       if (req.user.isAuthorizedOfficer) {
         originDeptAccessList.push('restricted');
       }
 
-      query.$or = [
-        {
-          departmentId: targetDeptObjId,
-          isDeletedForOriginDept: false,
-          accessControl: { $in: originDeptAccessList },
-        },
-        { _id: { $in: forwardedDocIds } },
-        { _id: { $in: userPermittedDocIds } },
+      andClauses.push({
+        $or: [
+          {
+            departmentId: targetDeptObjId,
+            isDeletedForOriginDept: false,
+            accessControl: { $in: originDeptAccessList },
+          },
+          { _id: { $in: forwardedDocIds } },
+          { _id: { $in: userPermittedDocIds } },
+          { createdBy: userObjId },
+          { currentHolderId: userObjId },
+        ],
+      });
+    }
+
+    // 2.5 e-Office scope filter: inbox | sent | created
+    if (cleanScope === 'inbox') {
+      const targetDeptObjId =
+        userDeptId && isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
+      const targetOr = [
+        { targetUserId: userObjId },
+        ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
       ];
+
+      const [pendingInboxDocIds, receivedInboxDocIds] = isUnmockedOffline(DocumentForward, 'distinct')
+        ? [[], []]
+        : await Promise.all([
+            DocumentForward.distinct('documentId', {
+              $or: targetOr,
+              status: { $in: ['sent', 'resend'] },
+              isDeletedForDept: false,
+            }),
+            DocumentForward.distinct('documentId', {
+              $or: [{ receivedBy: userObjId }, ...targetOr],
+              status: 'receive',
+              isDeletedForDept: false,
+            }),
+          ]);
+
+      andClauses.push({
+        $or: [
+          { _id: { $in: pendingInboxDocIds } },
+          { _id: { $in: receivedInboxDocIds }, currentHolderId: userObjId },
+        ],
+      });
+    } else if (cleanScope === 'sent') {
+      const sentDocIds = isUnmockedOffline(DocumentForward, 'distinct')
+        ? []
+        : await DocumentForward.distinct('documentId', {
+            forwardedBy: userObjId,
+            status: { $in: ['sent', 'resend', 'receive'] },
+            isDeletedForDept: false,
+          });
+      andClauses.push({ _id: { $in: sentDocIds } });
+    } else if (cleanScope === 'created') {
+      andClauses.push({ createdBy: userObjId });
     }
 
     // 3. Search text / title / subject / fileNumber
     if (search || subject) {
       const searchTerm = search || subject;
-      const searchConditions = [
-        { title: { $regex: searchTerm, $options: 'i' } },
-        { subject: { $regex: searchTerm, $options: 'i' } },
-        { fileNumber: { $regex: searchTerm, $options: 'i' } },
-      ];
-      if (query.$or) {
-        query.$and = [{ $or: query.$or }, { $or: searchConditions }];
-        delete query.$or;
-      } else {
-        query.$or = searchConditions;
-      }
+      andClauses.push({
+        $or: [
+          { title: { $regex: searchTerm, $options: 'i' } },
+          { subject: { $regex: searchTerm, $options: 'i' } },
+          { fileNumber: { $regex: searchTerm, $options: 'i' } },
+        ],
+      });
     }
 
     if (fileNumber) {
@@ -567,13 +648,29 @@ export const searchAndListDocuments = async (req, res, next) => {
       query.accessControl = accessControl.toLowerCase();
     }
 
+    if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
+      query.nature = String(nature).trim().toLowerCase();
+    }
+
+    if (fileType && ['non_sfs', 'sfs'].includes(String(fileType).trim().toLowerCase())) {
+      query.fileType = String(fileType).trim().toLowerCase();
+    }
+
+    if (mainCategory) {
+      query.mainCategory = String(mainCategory).trim();
+    }
+
     // 4. Accessor filter (Find files permitted to a specific user)
     if (accessorId) {
       const accessorObjId = isValidObjectId(accessorId) ? new mongoose.Types.ObjectId(accessorId) : accessorId;
       const accessorPermittedDocIds = await DocumentPermission.distinct('documentId', {
         userId: accessorObjId,
       });
-      query._id = { $in: accessorPermittedDocIds };
+      andClauses.push({ _id: { $in: accessorPermittedDocIds } });
+    }
+
+    if (andClauses.length > 0) {
+      query.$and = andClauses;
     }
 
     // 6. Date range filter (Registration Date)
@@ -625,6 +722,16 @@ export const searchAndListDocuments = async (req, res, next) => {
             },
             { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
             {
+              $lookup: {
+                from: 'users',
+                localField: 'currentHolderId',
+                foreignField: '_id',
+                as: 'currentHolderId',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+              },
+            },
+            { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
+            {
               $addFields: {
                 id: '$_id',
                 fileTitle: '$title',
@@ -637,6 +744,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             {
               $project: {
                 __v: 0,
+                notings: 0,
               },
             },
           ],
@@ -788,6 +896,16 @@ export const getDocumentById = async (req, res, next) => {
             {
               $lookup: {
                 from: 'users',
+                localField: 'currentHolderId',
+                foreignField: '_id',
+                as: 'currentHolderId',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+              },
+            },
+            { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
+            {
+              $lookup: {
+                from: 'users',
                 localField: 'approvedBy',
                 foreignField: '_id',
                 as: 'approvedBy',
@@ -923,6 +1041,91 @@ export const getDocumentById = async (req, res, next) => {
       },
       { $unwind: { path: '$contactDetails', preserveNullAndEmptyArrays: true } },
 
+      // 8.6 Join Attached Receipts (Table of Correspondences)
+      {
+        $lookup: {
+          from: 'receipts',
+          let: { docId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $eq: ['$attachedToFileId', '$$docId'] } } },
+            { $sort: { attachedOn: -1, createdAt: -1 } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'attachedBy',
+                foreignField: '_id',
+                as: 'attachedBy',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, designation: 1 } }],
+              },
+            },
+            { $unwind: { path: '$attachedBy', preserveNullAndEmptyArrays: true } },
+            {
+              $project: {
+                _id: 1,
+                receiptNumber: 1,
+                compNo: 1,
+                nature: 1,
+                subject: 1,
+                markedAs: 1,
+                attachedBy: 1,
+                attachedOn: 1,
+                attachmentRemarks: 1,
+                letterDate: 1,
+                receivedDate: 1,
+                pageNumber: 1,
+                fileUrl: 1,
+                status: 1,
+              },
+            },
+          ],
+          as: 'correspondences',
+        },
+      },
+
+      // 8.7 Join Dedicated Receipt Number Attachments (DocumentReceipt)
+      {
+        $lookup: {
+          from: 'documentreceipts',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ['$documentId', '$$docId'] },
+                    { $eq: ['$status', 'attached'] },
+                  ],
+                },
+              },
+            },
+            { $sort: { attachedOn: -1, createdAt: -1 } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'attachedBy',
+                foreignField: '_id',
+                as: 'attachedBy',
+                pipeline: [{ $project: { _id: 1, name: 1, email: 1, designation: 1 } }],
+              },
+            },
+            { $unwind: { path: '$attachedBy', preserveNullAndEmptyArrays: true } },
+            {
+              $project: {
+                _id: 1,
+                receiptId: 1,
+                receiptNumber: 1,
+                remark: 1,
+                markedAs: 1,
+                attachedBy: 1,
+                attachedOn: 1,
+                status: 1,
+              },
+            },
+          ],
+          as: 'attachedReceipts',
+        },
+      },
+
       // 9. Add Virtual Aliases & clean ID for full backward compatibility
       {
         $addFields: {
@@ -945,6 +1148,7 @@ export const getDocumentById = async (req, res, next) => {
       {
         $project: {
           __v: 0,
+          notings: 0,
         },
       },
     ]);
@@ -1219,6 +1423,10 @@ export const forwardDocument = async (req, res, next) => {
       targetDepartmentId,
       targetUserId,
       priority,
+      action,
+      dueDate,
+      notifyThrough,
+      intimateTo,
       accessControl,
       targetAudience,
       remarks,
@@ -1233,6 +1441,42 @@ export const forwardDocument = async (req, res, next) => {
         message: 'Either targetDepartmentId or targetUserId is required to forward document',
       });
     }
+
+    let normalizedAction = '';
+    if (action !== undefined && String(action).trim() !== '') {
+      normalizedAction = normalizeForwardAction(String(action));
+      if (!normalizedAction) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid action '${action}'. Allowed options: ${VALID_FORWARD_ACTIONS.join(', ')}`,
+        });
+      }
+    }
+
+    let parsedDueDate = null;
+    if (dueDate !== undefined && dueDate !== null && String(dueDate).trim() !== '') {
+      parsedDueDate = new Date(dueDate);
+      if (Number.isNaN(parsedDueDate.getTime())) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid dueDate format',
+        });
+      }
+    }
+
+    const rawIntimateIds = Array.isArray(intimateTo) ? intimateTo : parseStringArray(intimateTo);
+    const invalidIntimate = rawIntimateIds.find((uid) => !isValidObjectId(uid));
+    if (invalidIntimate) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid userId format in intimateTo: ${invalidIntimate}`,
+      });
+    }
+
+    const parsedNotifyThrough = {
+      email: Boolean(notifyThrough?.email ?? req.body.notifyEmail),
+      sms: Boolean(notifyThrough?.sms ?? req.body.notifySms),
+    };
 
     if (allowedUsers && Array.isArray(allowedUsers)) {
       const invalidUser = allowedUsers.find((u) => !isValidObjectId(u.userId));
@@ -1316,7 +1560,13 @@ export const forwardDocument = async (req, res, next) => {
       });
     }
 
-    const chosenPriority = (priority || document.priority || 'routine').toLowerCase();
+    const chosenPriority = normalizePriority(priority || document.priority || 'routine');
+    if (!chosenPriority) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid priority '${priority}'. Allowed options: ${VALID_PRIORITIES.join(', ')}`,
+      });
+    }
     const chosenAccess = (accessControl || targetAudience || 'general').toLowerCase();
     const initialStatus = requestedStatus === 'draft' ? 'draft' : 'sent';
 
@@ -1327,6 +1577,10 @@ export const forwardDocument = async (req, res, next) => {
       targetUserId: targetUserId || null,
       forwardedBy: req.user.id,
       priority: chosenPriority,
+      action: normalizedAction,
+      dueDate: parsedDueDate,
+      notifyThrough: parsedNotifyThrough,
+      intimateTo: rawIntimateIds,
       accessControl: chosenAccess,
       remarks: remarks || '',
       status: initialStatus,
@@ -1338,8 +1592,14 @@ export const forwardDocument = async (req, res, next) => {
       ? `officer '${targetUser.name}' (${targetDept.name})`
       : `'${targetDept.name}' department`;
 
-    // Only log if forwarded (sent). Draft forwards are kept silent without audit logs
+    // Lock green stickies, transfer custody if targetUserId is set, and log/notify when sent
     if (initialStatus === 'sent') {
+      await lockSentDocumentStickies(document._id);
+
+      if (targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+        await Document.findByIdAndUpdate(document._id, { currentHolderId: targetUserId }).catch(() => {});
+      }
+
       await recordDocumentLog({
         fileId: document._id,
         fileNumber: document.fileNumber || '',
@@ -1365,21 +1625,15 @@ export const forwardDocument = async (req, res, next) => {
           }
         }
 
-        if (recipientUserId) {
-          await Notification.create({
-            title: `File Forwarded: ${document.fileNumber || document.title}`,
-            message: `Document "${document.title}" has been forwarded to you by ${req.user.name || req.user.email}.${remarks ? ` Remarks: ${remarks}` : ''}`,
-            fileReferenceNumber: document.fileNumber || '',
-            fileReferenceId: document._id,
-            priority: chosenPriority,
-            broadcast: 'specific_user',
-            targetUser: recipientUserId,
-            targetEmployeeId: recipientEmpId,
-            createdBy: req.user.id,
-            classification: 'Workflow Directive',
-            status: 'active',
-          });
-        }
+        await notifyForwardRecipients({
+          document,
+          sender: req.user,
+          recipientUserId,
+          recipientEmpId,
+          intimateTo: rawIntimateIds,
+          priority: chosenPriority,
+          remarks,
+        });
       } catch (err) {
         console.error('Failed to create forward notification:', err.message);
       }
@@ -1445,6 +1699,10 @@ export const sendDraftForward = async (req, res, next) => {
     forwardRecord.status = 'sent';
     forwardRecord.sentAt = new Date();
     await forwardRecord.save();
+    await lockSentDocumentStickies(document._id);
+    if (forwardRecord.targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: forwardRecord.targetUserId }).catch(() => {});
+    }
 
     await recordDocumentLog({
       fileId: document._id,
@@ -1474,21 +1732,15 @@ export const sendDraftForward = async (req, res, next) => {
         }
       }
 
-      if (recipientUserId) {
-        await Notification.create({
-          title: `File Forwarded: ${document.fileNumber || document.title}`,
-          message: `Document "${document.title}" has been forwarded to you by ${req.user.name || req.user.email}.${forwardRecord.remarks ? ` Remarks: ${forwardRecord.remarks}` : ''}`,
-          fileReferenceNumber: document.fileNumber || '',
-          fileReferenceId: document._id,
-          priority: forwardRecord.priority || 'routine',
-          broadcast: 'specific_user',
-          targetUser: recipientUserId,
-          targetEmployeeId: recipientEmpId,
-          createdBy: req.user.id,
-          classification: 'Workflow Directive',
-          status: 'active',
-        });
-      }
+      await notifyForwardRecipients({
+        document,
+        sender: req.user,
+        recipientUserId,
+        recipientEmpId,
+        intimateTo: forwardRecord.intimateTo,
+        priority: forwardRecord.priority || 'routine',
+        remarks: forwardRecord.remarks,
+      });
     } catch (err) {
       console.error('Failed to create forward notification on send:', err.message);
     }
@@ -1572,7 +1824,14 @@ export const resendForward = async (req, res, next) => {
       forwardRecord.remarks = remarks;
     }
     if (priority) {
-      forwardRecord.priority = priority.toLowerCase();
+      const normP = normalizePriority(priority);
+      if (!normP) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid priority '${priority}'. Allowed options: ${VALID_PRIORITIES.join(', ')}`,
+        });
+      }
+      forwardRecord.priority = normP;
     }
     await forwardRecord.save();
 
@@ -1610,7 +1869,7 @@ export const resendForward = async (req, res, next) => {
           message: `Document "${document.title}" was re-forwarded to you (Attempt #${forwardRecord.resendCount}) by ${req.user.name || req.user.email}.${remarks ? ` Remarks: ${remarks}` : ''}`,
           fileReferenceNumber: document.fileNumber || '',
           fileReferenceId: document._id,
-          priority: forwardRecord.priority || 'urgent',
+          priority: toNotificationPriority(forwardRecord.priority || 'urgent'),
           broadcast: 'specific_user',
           targetUser: recipientUserId,
           targetEmployeeId: recipientEmpId,
@@ -1700,6 +1959,9 @@ export const recallForward = async (req, res, next) => {
     forwardRecord.recalledBy = req.user.id;
     forwardRecord.recallReason = recallNote;
     await forwardRecord.save();
+    if (forwardRecord.forwardedBy && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: forwardRecord.forwardedBy }).catch(() => {});
+    }
 
     await recordDocumentLog({
       fileId: document._id,
@@ -1812,6 +2074,9 @@ export const receiveForward = async (req, res, next) => {
     forwardRecord.status = 'receive';
     forwardRecord.receivedBy = req.user.id;
     forwardRecord.receivedTime = now;
+    if (remarks !== undefined && String(remarks).trim()) {
+      forwardRecord.receiveRemarks = String(remarks).trim();
+    }
 
     if (isPhysicalFileReceived === true || isPhysicalFileReceived === 'true') {
       forwardRecord.isPhysicalFileReceived = true;
@@ -1819,6 +2084,9 @@ export const receiveForward = async (req, res, next) => {
     }
 
     await forwardRecord.save();
+    if (!isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+      await Document.findByIdAndUpdate(document._id, { currentHolderId: req.user.id }).catch(() => {});
+    }
 
     // 1. Grant DocumentPermission to recipient officer
     const permUserId = forwardRecord.targetUserId || req.user.id;
@@ -1858,19 +2126,7 @@ export const receiveForward = async (req, res, next) => {
       await DocumentPermission.insertMany(permDocs, { ordered: false }).catch(() => {});
     }
 
-    // 2. Create DocumentWorkflowStatus ONLY now upon receipt
-    const workflowStatus = await DocumentWorkflowStatus.create({
-      documentId: document._id,
-      employeeId: req.user.id,
-      departmentId: req.user.departmentId || forwardRecord.targetDepartmentId,
-      status: 'receive',
-      statusUpdateTime: now,
-      remarks: remarks || 'Forwarded file acknowledged and received',
-      isPhysicalFileReceived: forwardRecord.isPhysicalFileReceived,
-      physicalFileReceivedTime: forwardRecord.physicalFileReceivedTime,
-    });
-
-    // 3. Create Audit DocumentLog
+    // 2. Create Audit DocumentLog
     await recordDocumentLog({
       fileId: document._id,
       fileNumber: document.fileNumber || '',
@@ -1886,12 +2142,25 @@ export const receiveForward = async (req, res, next) => {
       .populate('fromDepartmentId', 'name code')
       .populate('receivedBy', 'name employeeId designation email');
 
+    const finalForward = populated || forwardRecord;
+
     res.status(200).json({
       success: true,
       message: 'Document successfully received and custody accepted',
       data: {
-        forward: populated || forwardRecord,
-        workflowStatus,
+        forward: finalForward,
+        workflowStatus: {
+          _id: finalForward._id,
+          documentId: document._id,
+          employeeId: finalForward.receivedBy || req.user.id,
+          departmentId: finalForward.targetDepartmentId || req.user.departmentId,
+          status: finalForward.status,
+          statusUpdateTime: finalForward.receivedTime || now,
+          remarks: finalForward.receiveRemarks || finalForward.remarks || 'Forwarded file acknowledged and received',
+          isCurrent: true,
+          isPhysicalFileReceived: Boolean(finalForward.isPhysicalFileReceived),
+          physicalFileReceivedTime: finalForward.physicalFileReceivedTime || null,
+        },
       },
     });
   } catch (error) {
@@ -2090,6 +2359,16 @@ export const addSticky = async (req, res, next) => {
 
     const finalPageNumber = parseInt(pageNumber, 10) || 1;
 
+    let attachmentUrl = '';
+    let attachmentName = '';
+    let attachmentOriginalName = '';
+    if (req.file) {
+      const moved = moveToDocumentFolder(req.file.path, document._id, 'stickies');
+      attachmentUrl = moved ? moved.fileUrl : `/uploads/${req.file.filename}`;
+      attachmentName = moved ? moved.filename : req.file.filename;
+      attachmentOriginalName = req.file.originalname || '';
+    }
+
     const newSticky = await DocumentSticky.create({
       documentId: document._id,
       userId: targetUserId,
@@ -2100,14 +2379,18 @@ export const addSticky = async (req, res, next) => {
       pageNumber: finalPageNumber,
       status: 'pending',
       isApproved: false,
+      attachmentUrl,
+      attachmentName,
+      attachmentOriginalName,
     });
 
     await recordDocumentLog({
       fileId: document._id,
+      fileNumber: document.fileNumber || '',
       user: req.user,
       action: 'ADD_STICKY',
-      description: `Sticky note (${newSticky.color}, page ${newSticky.pageNumber}) attached by ${authorName}`,
-      details: { color: newSticky.color, note: newSticky.note, pageNumber: newSticky.pageNumber },
+      details: `Sticky note (${newSticky.color}, page ${newSticky.pageNumber}) attached by ${authorName}`,
+      req,
     });
 
     const allStickies = await DocumentSticky.find({ documentId: document._id }).sort({ createdAt: -1 });
@@ -2124,99 +2407,7 @@ export const addSticky = async (req, res, next) => {
 };
 
 /**
- * 12. Add Official Document Noting
- */
-export const addNoting = async (req, res, next) => {
-  try {
-    const { text } = req.body;
-    if (!text) {
-      return res.status(400).json({
-        success: false,
-        message: 'Noting content text is required',
-      });
-    }
-
-    const document = req.document;
-    const newNoting = {
-      text: text.trim(),
-      author: req.user.id,
-      authorName: req.user.name || req.user.email,
-      isApproved: false,
-      createdAt: new Date(),
-    };
-
-    document.notings.push(newNoting);
-    await document.save();
-
-    await recordDocumentLog({
-      documentId: document._id,
-      user: req.user,
-      action: 'ADD_NOTING',
-      description: `Official noting drafted by ${newNoting.authorName}`,
-      details: { text: newNoting.text },
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Document noting added. Awaiting authorized signature/approval.',
-      data: document.notings,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 13. Approve Official Document Noting
- * Admin / Super Admin
- */
-export const approveNoting = async (req, res, next) => {
-  try {
-    const { notingId } = req.params;
-    const document = req.document;
-
-    if (req.user.role !== 'super_admin' && req.user.role !== 'department_admin' && req.user.role !== 'ministry_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Only Department Admins, Ministry Admins, or Super Admins can sign and approve document notings',
-      });
-    }
-
-    const noting = document.notings.id(notingId);
-    if (!noting) {
-      return res.status(404).json({
-        success: false,
-        message: 'Document noting not found',
-      });
-    }
-
-    noting.isApproved = true;
-    noting.approvedBy = req.user.id;
-    noting.approvedByName = req.user.name || req.user.email;
-    noting.approvedAt = new Date();
-
-    await document.save();
-
-    await recordDocumentLog({
-      documentId: document._id,
-      user: req.user,
-      action: 'APPROVE_NOTING',
-      description: `Official noting approved and signed by ${noting.approvedByName}`,
-      details: { notingId },
-    });
-
-    res.status(200).json({
-      success: true,
-      message: 'Document noting approved and signed successfully',
-      data: noting,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 14. Withdraw File
+ * 12. Withdraw File
  */
 export const withdrawFile = async (req, res, next) => {
   try {
@@ -2785,48 +2976,6 @@ export const getDocumentLogs = async (req, res, next) => {
         data: logs,
       })
     );
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 19. Create Document Activity Log Entry
- */
-export const createDocumentLog = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const { action, details, fileNumber } = req.body;
-
-    if (!action) {
-      return res.status(400).json({
-        success: false,
-        message: 'Action is required',
-      });
-    }
-
-    const document = req.document || (await Document.findById(id));
-    if (!document) {
-      return res.status(404).json({
-        success: false,
-        message: 'Document not found',
-      });
-    }
-
-    const log = await recordDocumentLog({
-      fileId: document._id,
-      fileNumber: fileNumber || document.fileNumber || '',
-      user: req.user,
-      action,
-      details: details || '',
-      req,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Document activity log created successfully',
-      data: log,
-    });
   } catch (error) {
     next(error);
   }
@@ -3453,6 +3602,350 @@ export const upsertDocumentContact = async (req, res, next) => {
       success: true,
       message: 'Document contact details saved successfully',
       data: updatedContact,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/documents/:id/receipts/available
+ * Search available Receipts to attach into this File's Table of Correspondences (TOC).
+ */
+export const getAvailableReceiptsForDocument = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { year, search, nature } = req.query;
+    const { page, pageSize, skip } = getPaginationParams(req.query, 10, 100);
+
+    let attachedNumbers = [];
+    if (!isUnmockedOffline(DocumentReceipt, 'find')) {
+      const q = DocumentReceipt.find({ documentId: document._id, status: 'attached' });
+      attachedNumbers =
+        typeof q?.distinct === 'function'
+          ? await q.distinct('receiptNumber')
+          : (await q || []).map((r) => r.receiptNumber).filter(Boolean);
+    }
+
+    const filter = { status: { $ne: 'closed' } };
+    if (attachedNumbers.length > 0) {
+      filter.receiptNumber = { $nin: attachedNumbers };
+    }
+    if (year && /^\d{4}$/.test(String(year).trim())) {
+      const y = String(year).trim();
+      filter.diaryDate = {
+        $gte: new Date(`${y}-01-01T00:00:00.000Z`),
+        $lte: new Date(`${y}-12-31T23:59:59.999Z`),
+      };
+    }
+    if (nature && ['electronic', 'physical'].includes(String(nature).trim().toLowerCase())) {
+      filter.nature = String(nature).trim().toLowerCase();
+    }
+    if (search && String(search).trim()) {
+      const regex = new RegExp(String(search).trim(), 'i');
+      filter.$or = [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }];
+    }
+
+    const [total, receipts] = await Promise.all([
+      Receipt.countDocuments(filter),
+      Receipt.find(filter)
+        .select('nature compNo receiptNumber subject diaryDate receivedDate pageNumber status')
+        .sort({ diaryDate: -1, createdAt: -1 })
+        .skip(skip)
+        .limit(pageSize)
+        .lean(),
+    ]);
+
+    res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/documents/:id/receipts/attach-numbers
+ * Attach one or more receipts (by receiptIds) with a required remark using DocumentReceipt.
+ */
+export const attachReceiptNumbersToFile = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { receiptIds, receiptId, remark, remarks, markedAs = '' } = req.body || {};
+
+    const rawIds = receiptIds !== undefined ? receiptIds : receiptId;
+    const ids = [
+      ...new Set(
+        parseStringArray(rawIds)
+          .map((id) => String(id || '').trim())
+          .filter(Boolean)
+      ),
+    ];
+
+    if (ids.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one receiptId is required in receiptIds',
+      });
+    }
+
+    const invalidId = ids.find((rid) => !isValidObjectId(rid));
+    if (invalidId) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid receiptId format: ${invalidId}`,
+      });
+    }
+
+    const cleanRemark = String(remark !== undefined ? remark : remarks || '').trim();
+    if (!cleanRemark) {
+      return res.status(400).json({
+        success: false,
+        message: 'Remark is required when attaching receipts',
+      });
+    }
+    if (cleanRemark.length > 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Remark cannot exceed 1000 characters',
+      });
+    }
+
+    const matchedReceipts = (await Receipt.find({ _id: { $in: ids } })) || [];
+    if (matchedReceipts.length !== ids.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'One or more receipts were not found',
+      });
+    }
+
+    const conflict = matchedReceipts.find(
+      (r) => r.attachedToFileId && r.attachedToFileId.toString() !== document._id.toString()
+    );
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Receipt '${conflict.receiptNumber}' is already attached to another file`,
+      });
+    }
+
+    const allNumbers = matchedReceipts.map((r) => String(r.receiptNumber || r._id).trim().toUpperCase());
+
+    const existingAttachments = await DocumentReceipt.find({
+      documentId: document._id,
+      receiptNumber: { $in: allNumbers },
+      status: 'attached',
+    });
+
+    if (existingAttachments.length > 0) {
+      const dupList = existingAttachments.map((a) => a.receiptNumber).join(', ');
+      return res.status(409).json({
+        success: false,
+        message: `Receipt(s) already attached to this file: ${dupList}`,
+      });
+    }
+
+    const now = new Date();
+    const userId = req.user.id || req.user._id;
+    const cleanMarkedAs = String(markedAs || '').trim();
+
+    const attachmentPayloads = matchedReceipts.map((r) => ({
+      documentId: document._id,
+      receiptId: r._id,
+      receiptNumber: String(r.receiptNumber || r._id).trim().toUpperCase(),
+      remark: cleanRemark,
+      markedAs: cleanMarkedAs,
+      attachedBy: userId,
+      attachedOn: now,
+      status: 'attached',
+    }));
+
+    const createdAttachments = await DocumentReceipt.insertMany(attachmentPayloads);
+
+    const syncIds = matchedReceipts
+      .filter((r) => !r.attachedToFileId || r.attachedToFileId.toString() === document._id.toString())
+      .map((r) => r._id);
+    if (syncIds.length > 0 && !isUnmockedOffline(Receipt, 'updateMany')) {
+      await Receipt.updateMany(
+        { _id: { $in: syncIds } },
+        {
+          $set: {
+            attachedToFileId: document._id,
+            attachedBy: userId,
+            attachedOn: now,
+            attachmentRemarks: cleanRemark,
+            markedAs: cleanMarkedAs,
+            status: 'attached',
+          },
+        }
+      );
+    }
+
+    await recordDocumentLog({
+      fileId: document._id,
+      fileNumber: document.fileNumber || '',
+      user: req.user,
+      action: 'Receipt Numbers Attached',
+      details: `Attached receipt(s) [${allNumbers.join(', ')}] to file by ${req.user.name || req.user.email}. Remark: ${cleanRemark}`,
+      req,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `${matchedReceipts.length} receipt(s) attached to file successfully`,
+      data: createdAttachments,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/documents/:id/receipts
+ * List receipt numbers attached to a file (paginated).
+ */
+export const getDocumentReceipts = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { status = 'attached' } = req.query;
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+
+    const filter = { documentId: document._id };
+    if (status && status !== 'all') {
+      filter.status = status;
+    }
+
+    const [total, items] = await Promise.all([
+      DocumentReceipt.countDocuments(filter),
+      DocumentReceipt.find(filter)
+        .sort({ attachedOn: -1, createdAt: -1 })
+        .skip(skip)
+        .limit(pageSize)
+        .populate('attachedBy', 'name email designation employeeId')
+        .populate('receiptId', 'receiptNumber compNo subject nature fileUrl status')
+        .lean(),
+    ]);
+
+    res.status(200).json(
+      formatPaginatedResponse({
+        total,
+        page,
+        pageSize,
+        data: items,
+      })
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * DELETE /api/documents/:id/receipts/:attachmentId
+ * Detach a receipt number entry from a file while preserving audit history.
+ */
+export const detachDocumentReceipt = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { attachmentId } = req.params;
+    const { remark = '', remarks = '' } = req.body || {};
+
+    if (!isValidObjectId(attachmentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid attachmentId format',
+      });
+    }
+
+    const attachment = await DocumentReceipt.findOne({
+      _id: attachmentId,
+      documentId: document._id,
+      status: 'attached',
+    });
+    if (!attachment) {
+      return res.status(404).json({
+        success: false,
+        message: 'Attached receipt entry not found for this file',
+      });
+    }
+
+    const userId = req.user.id || req.user._id;
+    const cleanDetachRemark = String(remark || remarks || '').trim();
+    attachment.status = 'detached';
+    attachment.detachedBy = userId;
+    attachment.detachedAt = new Date();
+    attachment.detachRemark = cleanDetachRemark;
+    await attachment.save();
+
+    if (attachment.receiptId && !isUnmockedOffline(Receipt, 'findById')) {
+      const linkedReceipt = await Receipt.findById(attachment.receiptId);
+      if (
+        linkedReceipt &&
+        linkedReceipt.attachedToFileId &&
+        linkedReceipt.attachedToFileId.toString() === document._id.toString()
+      ) {
+        linkedReceipt.attachedToFileId = null;
+        linkedReceipt.attachedBy = null;
+        linkedReceipt.attachedOn = null;
+        linkedReceipt.attachmentRemarks = '';
+        linkedReceipt.markedAs = '';
+        linkedReceipt.status = linkedReceipt.forwardedToUserId ? 'sent' : 'inbox';
+        await linkedReceipt.save();
+      }
+    }
+
+    await recordDocumentLog({
+      fileId: document._id,
+      fileNumber: document.fileNumber || '',
+      user: req.user,
+      action: 'Receipt Number Detached',
+      details: `Detached receipt number [${attachment.receiptNumber}] from file by ${req.user.name || req.user.email}.${cleanDetachRemark ? ` Remark: ${cleanDetachRemark}` : ''}`,
+      req,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: `Receipt number '${attachment.receiptNumber}' detached successfully`,
+      data: attachment,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/documents/:id/send-preview
+ * Returns Current Green Note preview + Action & Priority dropdown options (e-Office Send Preview).
+ */
+export const getDocumentSendPreview = async (req, res, next) => {
+  try {
+    const document = req.document;
+    let currentGreenNote = null;
+    if (!isUnmockedOffline(DocumentSticky, 'findOne')) {
+      currentGreenNote = await DocumentSticky.findOne({
+        documentId: document._id,
+        color: 'green',
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+    }
+
+    res.status(200).json({
+      success: true,
+      data: {
+        document: {
+          _id: document._id,
+          fileNumber: document.fileNumber,
+          compNo: document.compNo,
+          title: document.title,
+          subject: document.subject,
+          nature: document.nature || 'electronic',
+          fileType: document.fileType || 'non_sfs',
+          departmentId: document.departmentId,
+        },
+        currentNote: currentGreenNote || null,
+        dropdownOptions: {
+          actions: DOCUMENT_OPTIONS.forward_action,
+          priorities: DOCUMENT_OPTIONS.priority,
+        },
+      },
     });
   } catch (error) {
     next(error);
