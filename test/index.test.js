@@ -6309,4 +6309,162 @@ describe('Target User Options (File Forward & Receipt To/CC)', () => {
 
     User.aggregate = origAggregate;
   });
+
+  it('recalls an unreceived forwarded receipt with required remarks, restores status to created, dismisses notifications, and allows re-forwarding', async () => {
+    const { Receipt } = await import('../src/models/receipt.model.js');
+    const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
+    const { User } = await import('../src/models/user.model.js');
+    const { Notification } = await import('../src/models/notification.model.js');
+    const { recallReceiptForward, forwardReceipt } = await import('../src/controllers/receipt.controller.js');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) { statusCode = c; return this; },
+      json(d) { responseData = d; return this; },
+    };
+
+    const receiptId = new mongoose.Types.ObjectId();
+    const movementId = new mongoose.Types.ObjectId();
+    const senderId = new mongoose.Types.ObjectId();
+    const recipientId = new mongoose.Types.ObjectId();
+    const ccId = new mongoose.Types.ObjectId();
+    const otherUserId = new mongoose.Types.ObjectId();
+
+    const mockReceipt = {
+      _id: receiptId,
+      receiptNumber: 'MOR/ENG/2026/R-901',
+      subject: 'Bridge Inspection',
+      status: 'sent',
+      currentHolderId: recipientId,
+      save: async function () { return this; },
+      toObject: function () {
+        return {
+          _id: this._id,
+          receiptNumber: this.receiptNumber,
+          subject: this.subject,
+          status: this.status,
+          currentHolderId: this.currentHolderId,
+        };
+      },
+    };
+
+    const mockMovement = {
+      _id: movementId,
+      receiptId,
+      fromUserId: senderId,
+      toUserId: recipientId,
+      ccUsers: [ccId],
+      remarks: 'Initial forward',
+      status: 'sent',
+      sentAt: new Date(Date.now() - 60000),
+      recalledAt: null,
+      save: async function () { return this; },
+    };
+
+    const origReceiptFindById = Receipt.findById;
+    const origMovFindOne = ReceiptMovement.findOne;
+    const origMovFindById = ReceiptMovement.findById;
+    const origMovCreate = ReceiptMovement.create;
+    const origUserFindById = User.findById;
+    const origUserFind = User.find;
+    const origNotifUpdateMany = Notification.updateMany;
+    const origNotifInsertMany = Notification.insertMany;
+
+    let dismissedQuery = null;
+    Receipt.findById = async () => mockReceipt;
+    ReceiptMovement.findOne = async (query) => {
+      if (query?._id?.$ne) return null;
+      return mockMovement;
+    };
+    ReceiptMovement.findById = () => ({
+      populate() { return this; },
+      then(resolve) { return resolve(mockMovement); },
+    });
+    Notification.updateMany = async (filter, update) => {
+      dismissedQuery = { filter, update };
+      return { modifiedCount: 2 };
+    };
+
+    // 1. Missing remarks -> 400
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: '   ' }, user: { id: senderId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('Remarks are required'));
+
+    // 2. Non-sender -> 403
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: 'wrong file' }, user: { id: otherUserId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 403);
+
+    // 3. Received movement -> 400
+    mockMovement.status = 'received';
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: 'wrong file' }, user: { id: senderId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('already been received'));
+
+    // 4. Valid recall -> 200, restores receipt.status = 'created' & currentHolderId = senderId
+    mockMovement.status = 'sent';
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: 'wrong file' }, user: { id: senderId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(mockMovement.status, 'recalled');
+    assert.strictEqual(mockMovement.remarks, 'wrong file');
+    assert.ok(mockMovement.recalledAt instanceof Date);
+    assert.strictEqual(mockReceipt.status, 'created');
+    assert.strictEqual(mockReceipt.currentHolderId.toString(), senderId.toString());
+    assert.strictEqual(dismissedQuery.filter.fileReferenceNumber, 'MOR/ENG/2026/R-901');
+    assert.strictEqual(dismissedQuery.filter.targetUser.$in.length, 2);
+    assert.strictEqual(dismissedQuery.update.$set.status, 'dismissed');
+
+    // 5. Already recalled -> 400
+    await recallReceiptForward(
+      { params: { id: receiptId.toString(), movementId: movementId.toString() }, body: { remarks: 'again' }, user: { id: senderId } },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 400);
+    assert.ok(responseData.message.includes('already been recalled'));
+
+    // 6. Sender can re-forward the recalled receipt via forwardReceipt
+    User.findById = async () => ({ _id: recipientId, name: 'Officer B', employeeId: 'EMP-02' });
+    User.find = () => ({ select: async () => [] });
+    ReceiptMovement.create = async (doc) => ({ _id: new mongoose.Types.ObjectId(), ...doc });
+    Notification.insertMany = async () => [];
+
+    await forwardReceipt(
+      {
+        params: { id: receiptId.toString() },
+        body: { targetUserId: recipientId.toString(), remarks: 'Corrected and re-sent' },
+        user: { id: senderId, name: 'Sender A' },
+      },
+      mockRes,
+      () => {}
+    );
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(mockReceipt.status, 'sent');
+    assert.strictEqual(mockReceipt.currentHolderId.toString(), recipientId.toString());
+
+    Receipt.findById = origReceiptFindById;
+    ReceiptMovement.findOne = origMovFindOne;
+    ReceiptMovement.findById = origMovFindById;
+    ReceiptMovement.create = origMovCreate;
+    User.findById = origUserFindById;
+    User.find = origUserFind;
+    Notification.updateMany = origNotifUpdateMany;
+    Notification.insertMany = origNotifInsertMany;
+  });
 });
