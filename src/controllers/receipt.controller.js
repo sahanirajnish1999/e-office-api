@@ -695,7 +695,7 @@ const getAdminScopedReceipts = async (req, res) => {
  * Helper: Fetch a single receipt by ID with populated references and chronological movements.
  * Triggered when ?receiptId=<objectId> is provided.
  */
-const getSingleReceiptDetails = async (req, res, receiptId) => {
+const getSingleReceiptDetails = async (req, res, receiptId, scope = '') => {
   // 1. Validate MongoDB ObjectId format before querying
   if (!isValidObjectId(receiptId)) {
     return res.status(400).json({ success: false, message: 'Invalid receiptId format' });
@@ -753,6 +753,42 @@ const getSingleReceiptDetails = async (req, res, receiptId) => {
     return res.status(404).json({ success: false, message: 'Receipt not found' });
   }
 
+  const cleanScope = String(scope || '').trim().toLowerCase();
+  const userId = req.user?.id || req.user?._id;
+  const latestMovement = receipt.movements?.[0];
+
+  if (
+    cleanScope === 'inbox' &&
+    userId &&
+    latestMovement &&
+    latestMovement.status === 'sent' &&
+    latestMovement.toUserId?._id?.toString() === userId.toString() &&
+    !isUnmockedOffline(ReceiptMovement, 'findOneAndUpdate')
+  ) {
+    const now = new Date();
+    const [updatedMov] = await Promise.all([
+      ReceiptMovement.findOneAndUpdate(
+        { _id: latestMovement._id, status: 'sent', toUserId: toObjId(userId) },
+        { $set: { status: 'received', receivedAt: now } },
+        { new: true }
+      ),
+      !isUnmockedOffline(Receipt, 'updateOne')
+        ? Receipt.updateOne(
+            { _id: receipt._id, status: 'sent' },
+            { $set: { status: 'inbox' } }
+          )
+        : Promise.resolve(),
+    ]);
+
+    if (updatedMov) {
+      latestMovement.status = 'received';
+      latestMovement.receivedAt = updatedMov.receivedAt || now;
+      if (receipt.status === 'sent') {
+        receipt.status = 'inbox';
+      }
+    }
+  }
+
   return res.status(200).json({ success: true, data: receipt });
 };
 
@@ -767,11 +803,11 @@ const getSingleReceiptDetails = async (req, res, receiptId) => {
  */
 export const getReceipts = async (req, res, next) => {
   try {
-    const { receiptId, isAdmin } = req.query;
+    const { receiptId, isAdmin, scope } = req.query;
 
     // Priority 1: Single receipt lookup by ID
     if (receiptId !== undefined && String(receiptId).trim() !== '') {
-      return await getSingleReceiptDetails(req, res, String(receiptId).trim());
+      return await getSingleReceiptDetails(req, res, String(receiptId).trim(), scope);
     }
 
     // Priority 2: Admin-scoped receipt listing
