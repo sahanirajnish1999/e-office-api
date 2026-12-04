@@ -110,7 +110,6 @@ export const listReplicas = async (req, res, next) => {
             { $unwind: { path: '$reviewedBy', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
               },
             },
             {

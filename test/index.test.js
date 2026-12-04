@@ -25,7 +25,7 @@ import { checkPermission } from '../src/middlewares/permission.middleware.js';
 import { sendAccountCreatedEmail, sendSignatureOtpEmail } from '../src/utils/mail.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../src/utils/file.util.js';
 import { listDepartments, updateDepartment, deleteDepartment, getDepartmentById as getDeptById } from '../src/controllers/department.controller.js';
-import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary, superAdminUpdatePermissions } from '../src/controllers/user.controller.js';
+import { listUsers, getUserCounts, updateLastActiveTime, getUserDashboardSummary, superAdminUpdatePermissions, getTargetUserOptions } from '../src/controllers/user.controller.js';
 import { getAllDocumentLogs, getDocumentById, searchAndListDocuments, listDocumentPermissions, getMyDocumentCounts, searchAndListDocumentsAlphabetical, archiveDocument, listArchivedDocuments, forwardDocument, sendDraftForward, resendForward, recallForward, receiveForward, getPendingReceiptForwards } from '../src/controllers/document.controller.js';
 import { generateNextEmployeeId, createEmployee, listEmployees } from '../src/controllers/employee.controller.js';
 import { listReplicas } from '../src/controllers/document.replica.controller.js';
@@ -2651,16 +2651,8 @@ describe('Project Tests', () => {
 
   it('should verify searchAndListDocumentsAlphabetical handles single day createdDate, search text, and access user name filters', async () => {
     const origDocAgg = Document.aggregate;
-    const origUserFind = User.find;
-    const origPermDistinct = DocumentPermission.distinct;
 
     let capturedPipeline = null;
-
-    User.find = () => ({
-      select: async () => [{ _id: '650c1f1e1f1e1f1e1f1e9999' }],
-    });
-
-    DocumentPermission.distinct = async () => ['650c1f1e1f1e1f1e1f1e0001'];
 
     Document.aggregate = async (pipeline) => {
       capturedPipeline = pipeline;
@@ -2706,8 +2698,6 @@ describe('Project Tests', () => {
     await searchAndListDocumentsAlphabetical(req, res, () => {});
 
     Document.aggregate = origDocAgg;
-    User.find = origUserFind;
-    DocumentPermission.distinct = origPermDistinct;
 
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(responseData.success, true);
@@ -2728,9 +2718,13 @@ describe('Project Tests', () => {
     const textCond = andArray.find((c) => c.$or && c.$or.some((o) => o.title && o.title.$regex === 'Rails'));
     assert.ok(textCond, 'Search text condition on title and subject must exist');
 
-    // 3. Verify access user name condition
-    const accessCond = andArray.find((c) => c.$or && c.$or.some((o) => o._id && o._id.$in));
-    assert.ok(accessCond, 'Access user name filter must match permitted docs and createdBy');
+    // 3. Verify access user name $lookup + $match stages
+    const hasCreatorLookup = capturedPipeline.some((s) => s.$lookup?.as === '_matchedCreator');
+    const hasPermUserLookup = capturedPipeline.some((s) => s.$lookup?.as === '_matchedPermUser');
+    const accessMatch = capturedPipeline.find(
+      (s) => s.$match?.$or && s.$match.$or.some((o) => Object.prototype.hasOwnProperty.call(o, '_matchedCreator.0'))
+    );
+    assert.ok(hasCreatorLookup && hasPermUserLookup && accessMatch, 'Access user name filter must lookup permitted users and creators in single pipeline');
   });
 
   it('should verify document model separates file storage into DocumentFile and sums total pages', async () => {
@@ -2887,7 +2881,7 @@ describe('Project Tests', () => {
     // Verify pipeline stages
     const matchStage = capturedPipeline.find((s) => s.$match);
     assert.ok(matchStage, '$match stage must exist');
-    assert.strictEqual(matchStage.$match.$and[0].status, 'archived');
+    assert.strictEqual(matchStage.$match.status, 'archived');
 
     const facetStage = capturedPipeline.find((s) => s.$facet);
     assert.ok(facetStage, '$facet stage must exist');
@@ -3157,17 +3151,21 @@ describe('Project Tests', () => {
     assert.strictEqual(statusCode, 403);
     assert.ok(responseData.message.includes('within your ministry'));
 
-    // 3. checkDocumentAccess allows Ministry Admin for document in their ministry
-    const origDocFindById = Document.findById;
-    Document.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e5001',
-      title: 'Railway Signal Policy',
-      departmentId: '650c1f1e1f1e1f1e1f1e3001',
-    });
-    Department.findById = async () => ({
-      _id: '650c1f1e1f1e1f1e1f1e3001',
-      ministryId: '650c1f1e1f1e1f1e1f1e2001',
-    });
+    // 3. checkDocumentAccess allows Ministry Admin for document in their ministry via single Document.aggregate
+    const origDocAggregate = Document.aggregate;
+    Document.aggregate = async () => [
+      {
+        _id: '650c1f1e1f1e1f1e1f1e5001',
+        title: 'Railway Signal Policy',
+        departmentId: '650c1f1e1f1e1f1e1f1e3001',
+        _originDept: [
+          {
+            _id: '650c1f1e1f1e1f1e1f1e3001',
+            ministryId: '650c1f1e1f1e1f1e1f1e2001',
+          },
+        ],
+      },
+    ];
 
     let nextCalled = false;
     const mockReq = {
@@ -3180,7 +3178,7 @@ describe('Project Tests', () => {
       nextCalled = true;
     });
 
-    Document.findById = origDocFindById;
+    Document.aggregate = origDocAggregate;
     Department.findById = origDeptFindById;
 
     assert.strictEqual(nextCalled, true);
@@ -3410,8 +3408,10 @@ describe('Project Tests', () => {
     const origPermFindOneAndUpdate = DocumentPermission.findOneAndUpdate;
     const origLogCreate = DocumentLog.create;
     const origNotifCreateGlobal = Notification.create;
+    const origNotifInsertManyGlobal = Notification.insertMany;
     DocumentLog.create = async () => ({});
     Notification.create = async () => ({});
+    Notification.insertMany = async (docs) => docs;
     User.findOne = async () => null;
 
     const mockFinanceUser = {
@@ -3511,6 +3511,7 @@ describe('Project Tests', () => {
     DocumentPermission.findOneAndUpdate = origPermFindOneAndUpdate;
     DocumentLog.create = origLogCreate;
     Notification.create = origNotifCreateGlobal;
+    Notification.insertMany = origNotifInsertManyGlobal;
   });
 
   it('should verify forward lifecycle: draft (no log), send, resend, recall, receive (with receivedTime) and no permissions until received', async () => {
@@ -3544,12 +3545,18 @@ describe('Project Tests', () => {
     const origPermFindOneAndUpdate = DocumentPermission.findOneAndUpdate;
     const origLogCreate = DocumentLog.create;
     const origNotifCreate = Notification.create;
+    const origNotifInsertMany = Notification.insertMany;
     const origNotifUpdateMany = Notification.updateMany;
 
     let capturedNotifications = [];
     Notification.create = async (notif) => {
       capturedNotifications.push(notif);
       return { _id: '650c1f1e1f1e1f1e1f1e9501', ...notif };
+    };
+    Notification.insertMany = async (notifs) => {
+      const inserted = notifs.map((n, idx) => ({ _id: `650c1f1e1f1e1f1e1f1e950${idx + 1}`, ...n }));
+      capturedNotifications.push(...inserted);
+      return inserted;
     };
 
     let capturedDismissed = [];
@@ -3803,6 +3810,7 @@ describe('Project Tests', () => {
     DocumentPermission.findOneAndUpdate = origPermFindOneAndUpdate;
     DocumentLog.create = origLogCreate;
     Notification.create = origNotifCreate;
+    Notification.insertMany = origNotifInsertMany;
     Notification.updateMany = origNotifUpdateMany;
   });
 });
@@ -4754,6 +4762,7 @@ describe('e-Office Receipt, File Create, Sticky Lock & Forward Options', () => {
     const origFwdFindById = DocumentForward.findById;
     const origUserFindById = User.findById;
     const origNotifCreate = Notification.create;
+    const origNotifInsertMany = Notification.insertMany;
     const origContactCreate = DocumentContact.create;
     const origContactFindOne = DocumentContact.findOne;
     const origReceiptFindOne = Receipt.findOne;
@@ -4781,6 +4790,7 @@ describe('e-Office Receipt, File Create, Sticky Lock & Forward Options', () => {
     DocumentPermission.create = async (d) => d;
     DocumentLog.create = async (d) => d;
     Notification.create = async (d) => d;
+    Notification.insertMany = async (d) => d;
     DocumentContact.create = async (d) => ({ _id: '650c1f1e1f1e1f1e1f1e8801', ...d });
     DocumentContact.findOne = () => ({ lean: async () => null });
 
@@ -5053,6 +5063,7 @@ describe('e-Office Receipt, File Create, Sticky Lock & Forward Options', () => {
     DocumentForward.findById = origFwdFindById;
     User.findById = origUserFindById;
     Notification.create = origNotifCreate;
+    Notification.insertMany = origNotifInsertMany;
     DocumentContact.create = origContactCreate;
     DocumentContact.findOne = origContactFindOne;
     Receipt.findOne = origReceiptFindOne;
@@ -5578,17 +5589,13 @@ describe('Documents & Collaboration: e-Office Scope Filter & Send Preview', () =
     );
 
     const origAggregate = Document.aggregate;
-    const origFwdDistinct = DocumentForward.distinct;
-    const origPermDistinct = DocumentPermission.distinct;
     const origStickyFindOne = DocumentSticky.findOne;
 
-    let capturedMatch = null;
+    let capturedPipeline = null;
     Document.aggregate = async (pipeline) => {
-      capturedMatch = pipeline[0].$match;
+      capturedPipeline = pipeline;
       return [{ totalCount: [{ total: 1 }], paginatedData: [{ _id: '1', title: 'Scoped File' }] }];
     };
-    DocumentForward.distinct = async () => ['650c1f1e1f1e1f1e1f1e9991'];
-    DocumentPermission.distinct = async () => ['650c1f1e1f1e1f1e1f1e9992'];
     DocumentSticky.findOne = () => ({
       sort: () => ({
         lean: async () => ({ _id: 's1', color: 'green', note: 'Current green note text' }),
@@ -5620,7 +5627,7 @@ describe('Documents & Collaboration: e-Office Scope Filter & Send Preview', () =
     await searchAndListDocuments({ query: { scope: 'all' }, user: empUser }, mockRes, () => {});
     assert.strictEqual(statusCode, 400);
 
-    // 2. Employee with scope=inbox succeeds and excludes unforwarded created files (requires forward/received match)
+    // 2. Employee with scope=inbox uses single-roundtrip $lookup on documentforwards + $match (pending or held receive)
     statusCode = 200;
     await searchAndListDocuments(
       { query: { scope: 'inbox', nature: 'electronic' }, user: empUser },
@@ -5628,30 +5635,27 @@ describe('Documents & Collaboration: e-Office Scope Filter & Send Preview', () =
       () => {}
     );
     assert.strictEqual(statusCode, 200);
-    assert.strictEqual(capturedMatch.nature, 'electronic');
-    assert.ok(Array.isArray(capturedMatch.$and));
+    assert.strictEqual(capturedPipeline[0].$match.nature, 'electronic');
+    assert.ok(capturedPipeline.some((s) => s.$lookup?.as === '_scopeInbox'));
     assert.ok(
-      capturedMatch.$and.some(
-        (clause) =>
-          Array.isArray(clause.$or) &&
-          clause.$or.some((sub) => sub._id && Array.isArray(sub._id.$in) && !Object.prototype.hasOwnProperty.call(sub, 'currentHolderId')) &&
-          clause.$or.some((sub) => sub._id && Object.prototype.hasOwnProperty.call(sub, 'currentHolderId'))
+      capturedPipeline.some(
+        (s) =>
+          Array.isArray(s.$match?.$or) &&
+          s.$match.$or.some((sub) => Object.prototype.hasOwnProperty.call(sub, '_scopeInbox._id') && !Object.prototype.hasOwnProperty.call(sub, 'currentHolderId')) &&
+          s.$match.$or.some((sub) => Object.prototype.hasOwnProperty.call(sub, 'currentHolderId'))
       )
     );
 
-    // 3. Employee with scope=sent matches forwarded docs
+    // 3. Employee with scope=sent matches forwarded docs via single-roundtrip $lookup
     await searchAndListDocuments({ query: { scope: 'sent' }, user: empUser }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.ok(
-      capturedMatch.$and.some(
-        (clause) => clause._id && Array.isArray(clause._id.$in) && clause._id.$in.length === 1
-      )
-    );
+    assert.ok(capturedPipeline.some((s) => s.$lookup?.as === '_scopeSent'));
+    assert.ok(capturedPipeline.some((s) => s.$match && Object.prototype.hasOwnProperty.call(s.$match, '_scopeSent.0')));
 
-    // 4. Employee with scope=created matches createdBy
+    // 4. Employee with scope=created matches createdBy in initial $match
     await searchAndListDocuments({ query: { scope: 'created' }, user: empUser }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.ok(capturedMatch.$and.some((clause) => Object.prototype.hasOwnProperty.call(clause, 'createdBy')));
+    assert.ok(Object.prototype.hasOwnProperty.call(capturedPipeline[0].$match, 'createdBy'));
 
     // 5. getDocumentSendPreview returns current green sticky + dropdown options
     await getDocumentSendPreview(
@@ -5676,8 +5680,6 @@ describe('Documents & Collaboration: e-Office Scope Filter & Send Preview', () =
     assert.ok(responseData.data.dropdownOptions.priorities.length >= 5);
 
     Document.aggregate = origAggregate;
-    DocumentForward.distinct = origFwdDistinct;
-    DocumentPermission.distinct = origPermDistinct;
     DocumentSticky.findOne = origStickyFindOne;
   });
 });
@@ -5690,7 +5692,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const { Department } = await import('../src/models/department.model.js');
     const { User } = await import('../src/models/user.model.js');
     const { Notification } = await import('../src/models/notification.model.js');
-    const { createReceipt, forwardReceipt, listReceipts } = await import(
+    const { createReceipt, forwardReceipt, getReceipts } = await import(
       '../src/controllers/receipt.controller.js'
     );
 
@@ -5719,13 +5721,11 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const origReceiptFindOne = Receipt.findOne;
     const origReceiptCreate = Receipt.create;
     const origReceiptFindById = Receipt.findById;
-    const origReceiptCount = Receipt.countDocuments;
-    const origReceiptFind = Receipt.find;
+    const origReceiptAggregate = Receipt.aggregate;
     const origReceiptFileCreate = ReceiptFile.create;
     const origMovementCreate = ReceiptMovement.create;
-    const origMovementDistinct = ReceiptMovement.distinct;
     const origUserFindById = User.findById;
-    const origNotifCreate = Notification.create;
+    const origNotifInsertMany = Notification.insertMany;
 
     const deptId = '650c1f1e1f1e1f1e1f1e2001';
     const userId = '650c1f1e1f1e1f1e1f1e1001';
@@ -5734,6 +5734,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     let storedReceipt = null;
     let storedReceiptFile = null;
     const storedMovements = [];
+    let capturedReceiptPipeline = null;
 
     Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
     Receipt.findOne = async () => null;
@@ -5759,31 +5760,12 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
       storedMovements.push(m);
       return m;
     };
-    ReceiptMovement.distinct = async () => [storedReceipt._id];
     User.findById = async () => ({ _id: targetUserId, name: 'Target Officer', employeeId: 'MOR/ENG/009' });
-    Notification.create = async () => ({});
-    Receipt.countDocuments = async () => 1;
-    Receipt.find = () => ({
-      populate: () => ({
-        populate: () => ({
-          populate: () => ({
-            populate: () => ({
-              populate: () => ({
-                populate: () => ({
-                  sort: () => ({
-                    skip: () => ({
-                      limit: () => ({
-                        lean: async () => [storedReceipt],
-                      }),
-                    }),
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
-      }),
-    });
+    Notification.insertMany = async (docs) => docs;
+    Receipt.aggregate = async (pipeline) => {
+      capturedReceiptPipeline = pipeline;
+      return [{ totalCount: [{ total: 1 }], paginatedData: [{ ...storedReceipt, isCcCopy: false, receiptRole: 'main' }] }];
+    };
 
     let statusCode = 0;
     let responseData = null;
@@ -5833,8 +5815,8 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.strictEqual(storedMovements[0].toUserId, targetUserId);
     assert.strictEqual(storedReceipt.currentHolderId, targetUserId);
 
-    // 4. listReceipts scope=sent queries ReceiptMovement.distinct and scope=created filters by createdBy
-    await listReceipts(
+    // 4. getReceipts scope=sent queries receiptmovements via $lookup and scope=created filters by createdBy
+    await getReceipts(
       {
         query: { scope: 'sent' },
         user: { id: userId, role: 'super_admin' },
@@ -5844,8 +5826,10 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     );
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(responseData.data.length, 1);
+    assert.ok(capturedReceiptPipeline.some((s) => s.$lookup?.from === 'receiptmovements' && s.$lookup?.as === '_userMovs'));
+    assert.ok(capturedReceiptPipeline.some((s) => s.$match?.['_userMovs.isFrom'] === true));
 
-    await listReceipts(
+    await getReceipts(
       {
         query: { scope: 'created' },
         user: { id: userId, role: 'super_admin' },
@@ -5854,8 +5838,9 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
       () => {}
     );
     assert.strictEqual(statusCode, 200);
+    assert.strictEqual(capturedReceiptPipeline[0].$match.createdBy.toString(), userId);
 
-    await listReceipts(
+    await getReceipts(
       {
         query: { scope: 'all' },
         user: { id: userId, role: 'super_admin' },
@@ -5869,13 +5854,11 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     Receipt.findOne = origReceiptFindOne;
     Receipt.create = origReceiptCreate;
     Receipt.findById = origReceiptFindById;
-    Receipt.countDocuments = origReceiptCount;
-    Receipt.find = origReceiptFind;
+    Receipt.aggregate = origReceiptAggregate;
     ReceiptFile.create = origReceiptFileCreate;
     ReceiptMovement.create = origMovementCreate;
-    ReceiptMovement.distinct = origMovementDistinct;
     User.findById = origUserFindById;
-    Notification.create = origNotifCreate;
+    Notification.insertMany = origNotifInsertMany;
   });
 
   it('supports multi-user CC, notifyThrough, dueDate, action, priority, and CC inbox/scope filtering on forwardReceipt', async () => {
@@ -5883,16 +5866,14 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
     const { User } = await import('../src/models/user.model.js');
     const { Notification } = await import('../src/models/notification.model.js');
-    const { forwardReceipt, listReceipts } = await import('../src/controllers/receipt.controller.js');
+    const { forwardReceipt, getReceipts } = await import('../src/controllers/receipt.controller.js');
 
     const origReceiptFindById = Receipt.findById;
-    const origReceiptCount = Receipt.countDocuments;
-    const origReceiptFind = Receipt.find;
+    const origReceiptAggregate = Receipt.aggregate;
     const origMovementCreate = ReceiptMovement.create;
-    const origMovementDistinct = ReceiptMovement.distinct;
     const origUserFindById = User.findById;
     const origUserFind = User.find;
-    const origNotifCreate = Notification.create;
+    const origNotifInsertMany = Notification.insertMany;
 
     const senderId = '650c1f1e1f1e1f1e1f1e1001';
     const mainUserId = '650c1f1e1f1e1f1e1f1e1002';
@@ -5915,6 +5896,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     };
     const movements = [];
     const notifications = [];
+    let capturedCcPipeline = null;
 
     Receipt.findById = async () => mockReceipt;
     User.findById = async (id) => ({ _id: id, name: 'Main Officer', employeeId: 'MOR/ENG/002' });
@@ -5928,33 +5910,14 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
       movements.push(d);
       return { _id: '650c1f1e1f1e1f1e1f1e8889', ...d };
     };
-    ReceiptMovement.distinct = async () => [receiptId];
-    Notification.create = async (n) => {
-      notifications.push(n);
-      return n;
+    Notification.insertMany = async (docs) => {
+      notifications.push(...docs);
+      return docs;
     };
-    Receipt.countDocuments = async () => 1;
-    Receipt.find = () => ({
-      populate: () => ({
-        populate: () => ({
-          populate: () => ({
-            populate: () => ({
-              populate: () => ({
-                populate: () => ({
-                  sort: () => ({
-                    skip: () => ({
-                      limit: () => ({
-                        lean: async () => [{ ...mockReceipt }],
-                      }),
-                    }),
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
-      }),
-    });
+    Receipt.aggregate = async (pipeline) => {
+      capturedCcPipeline = pipeline;
+      return [{ totalCount: [{ total: 1 }], paginatedData: [{ ...mockReceipt, isCcCopy: true, receiptRole: 'cc' }] }];
+    };
 
     let statusCode = 0;
     let responseData = null;
@@ -6018,12 +5981,12 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.strictEqual(movements[0].action, 'Call for meeting');
     assert.strictEqual(movements[0].priority, 'immediate');
     assert.strictEqual(mockReceipt.currentHolderId, mainUserId);
-    // 1 primary notification + 2 CC notifications
+    // 1 primary notification + 2 CC notifications sent via batch Notification.insertMany
     assert.strictEqual(notifications.length, 3);
     assert.ok(notifications[1].title.startsWith('CC Receipt Forwarded:'));
 
-    // 4. CC recipient sees live receipt in inbox/cc with isCcCopy: true
-    await listReceipts(
+    // 4. CC recipient sees live receipt in inbox/cc with isCcCopy: true via single Receipt.aggregate
+    await getReceipts(
       {
         query: { scope: 'inbox' },
         user: { id: ccUser1, role: 'employee' },
@@ -6032,23 +5995,21 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
       () => {}
     );
     assert.strictEqual(statusCode, 200);
+    assert.ok(capturedCcPipeline.some((s) => s.$lookup?.from === 'receiptmovements' && s.$lookup?.as === '_userMovs'));
     assert.strictEqual(responseData.data[0].isCcCopy, true);
     assert.strictEqual(responseData.data[0].receiptRole, 'cc');
 
     Receipt.findById = origReceiptFindById;
-    Receipt.countDocuments = origReceiptCount;
-    Receipt.find = origReceiptFind;
+    Receipt.aggregate = origReceiptAggregate;
     ReceiptMovement.create = origMovementCreate;
-    ReceiptMovement.distinct = origMovementDistinct;
     User.findById = origUserFindById;
     User.find = origUserFind;
-    Notification.create = origNotifCreate;
+    Notification.insertMany = origNotifInsertMany;
   });
 
-  it('lists all receipts scoped by role in listAdminReceipts (super_admin, ministry_admin, department_admin) and blocks employee', async () => {
+  it('lists all receipts scoped by role in getReceipts (isAdmin=true) and fetches single receipt via receiptId', async () => {
     const { Receipt } = await import('../src/models/receipt.model.js');
-    const { Department } = await import('../src/models/department.model.js');
-    const { listAdminReceipts } = await import('../src/controllers/receipt.controller.js');
+    const { getReceipts } = await import('../src/controllers/receipt.controller.js');
 
     let statusCode = 0;
     let responseData = null;
@@ -6057,54 +6018,63 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
       json(d) { responseData = d; return this; },
     };
 
-    const origCount = Receipt.countDocuments;
-    const origFind = Receipt.find;
-    const origDeptFind = Department.find;
+    const origAggregate = Receipt.aggregate;
 
-    let capturedFilter = null;
-    Receipt.countDocuments = async (f) => { capturedFilter = f; return 1; };
-    Receipt.find = () => {
-      const chain = {
-        populate: () => chain,
-        sort: () => chain,
-        skip: () => chain,
-        limit: () => chain,
-        lean: async () => [{ _id: 'r1', receiptNumber: 'MOR/ENG/2026/R-001', status: 'inbox' }],
-      };
-      return chain;
+    let capturedPipeline = null;
+    Receipt.aggregate = async (pipeline) => {
+      capturedPipeline = pipeline;
+      return [{ totalCount: [{ total: 1 }], paginatedData: [{ _id: 'r1', receiptNumber: 'MOR/ENG/2026/R-001', status: 'inbox' }] }];
     };
 
     const mId = new mongoose.Types.ObjectId();
     const dId = new mongoose.Types.ObjectId();
     const uId = new mongoose.Types.ObjectId();
 
-    Department.find = () => ({ distinct: async () => [dId] });
-
-    // 1. Employee blocked with 403
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    // 1. Employee blocked with 403 when isAdmin=true
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 403);
 
     // 2. Super Admin sees all (or optional ministryId / departmentId)
-    await listAdminReceipts({ query: { ministryId: mId.toString(), status: 'inbox' }, user: { id: uId, role: 'super_admin' } }, mockRes, () => {});
+    await getReceipts({ query: { isAdmin: 'true', ministryId: mId.toString(), status: 'inbox' }, user: { id: uId, role: 'super_admin' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.strictEqual(capturedFilter.ministryId, mId.toString());
-    assert.strictEqual(capturedFilter.status, 'inbox');
+    assert.strictEqual(capturedPipeline[0].$match.ministryId.toString(), mId.toString());
+    assert.strictEqual(capturedPipeline[0].$match.status, 'inbox');
 
-    // 3. Ministry Admin scoped to user.ministryId + its departments
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'ministry_admin', ministryId: mId } }, mockRes, () => {});
+    // 3. Ministry Admin scoped to user.ministryId + its departments via single-roundtrip $lookup
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'ministry_admin', ministryId: mId } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.ok(Array.isArray(capturedFilter.$or));
-    assert.strictEqual(capturedFilter.$or[0].ministryId.toString(), mId.toString());
+    assert.ok(capturedPipeline.some((s) => s.$lookup?.from === 'departments' && s.$lookup?.as === '_minDept'));
+    const minMatch = capturedPipeline.find((s) => Array.isArray(s.$match?.$or) && s.$match.$or.some((o) => o.ministryId));
+    assert.ok(minMatch);
+    assert.strictEqual(minMatch.$match.$or[0].ministryId.toString(), mId.toString());
 
     // 4. Department Admin scoped to user.departmentId
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'department_admin', departmentId: dId } }, mockRes, () => {});
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'department_admin', departmentId: dId } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
-    assert.ok(Array.isArray(capturedFilter.$or));
-    assert.strictEqual(capturedFilter.$or[0].departmentId.toString(), dId.toString());
+    assert.ok(Array.isArray(capturedPipeline[0].$match.$or));
+    assert.strictEqual(capturedPipeline[0].$match.$or[0].departmentId.toString(), dId.toString());
 
-    Receipt.countDocuments = origCount;
-    Receipt.find = origFind;
-    Department.find = origDeptFind;
+    // 5. Invalid receiptId returns 400
+    await getReceipts({ query: { receiptId: 'bad-id' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 400);
+
+    // 6. Valid receiptId returns single receipt details (and overrides isAdmin)
+    const rId = new mongoose.Types.ObjectId();
+    Receipt.aggregate = async (pipeline) => {
+      capturedPipeline = pipeline;
+      return [{ _id: rId, receiptNumber: 'MOR/ENG/2026/R-001', movements: [] }];
+    };
+    await getReceipts({ query: { receiptId: rId.toString(), isAdmin: 'true' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.receiptNumber, 'MOR/ENG/2026/R-001');
+    assert.strictEqual(capturedPipeline[0].$match._id.toString(), rId.toString());
+
+    // 7. Missing receiptId returns 404
+    Receipt.aggregate = async () => [];
+    await getReceipts({ query: { receiptId: rId.toString() }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 404);
+
+    Receipt.aggregate = origAggregate;
   });
 });
 
@@ -6159,7 +6129,9 @@ describe('Documents & Collaboration: eFile Parity Fixes', () => {
     DocumentForward.findOne = async () => null;
     DocumentForward.create = async (d) => ({ _id: new mongoose.Types.ObjectId(), ...d });
     DocumentForward.findById = () => ({ populate: () => ({ populate: () => ({ populate: async () => null }) }) });
-    Notification.create = async (n) => { notifications.push(n); return n; };
+    // 1. forwardDocument notifies both targetUserId and intimateTo (deduped) via Notification.insertMany
+    const origNotifInsertMany = Notification.insertMany;
+    Notification.insertMany = async (docs) => { notifications.push(...docs); return docs; };
     DocumentLog.create = async (l) => { logs.push(l); return l; };
     DocumentSticky.updateMany = async () => ({ modifiedCount: 0 });
     DocumentSticky.create = async (s) => ({ _id: new mongoose.Types.ObjectId(), ...s });
@@ -6237,6 +6209,7 @@ describe('Documents & Collaboration: eFile Parity Fixes', () => {
     DocumentForward.create = origFwdCreate;
     DocumentForward.findById = origFwdFindById;
     Notification.create = origNotifCreate;
+    Notification.insertMany = origNotifInsertMany;
     DocumentLog.create = origLogCreate;
     DocumentSticky.updateMany = origStickyUpdateMany;
     DocumentSticky.create = origStickyCreate;
@@ -6244,5 +6217,96 @@ describe('Documents & Collaboration: eFile Parity Fixes', () => {
     DocumentReceipt.find = origDocReceiptFind;
     Receipt.countDocuments = origReceiptCount;
     Receipt.find = origReceiptFind;
+  });
+});
+
+describe('Target User Options (File Forward & Receipt To/CC)', () => {
+  it('uses a single $facet aggregation pipeline returning { userid, name, designation } with search, pagination, and excludeSelf', async () => {
+    const currentUserId = new mongoose.Types.ObjectId();
+    const targetId = new mongoose.Types.ObjectId();
+    const origAggregate = User.aggregate;
+    const capturedPipelines = [];
+
+    User.aggregate = async (pipeline) => {
+      capturedPipelines.push(pipeline);
+      return [
+        {
+          metadata: [{ total: 1 }],
+          data: [
+            {
+              userid: targetId,
+              name: 'Ananya Iyer',
+              designation: 'Senior Section Officer',
+            },
+          ],
+        },
+      ];
+    };
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(data) {
+        responseData = data;
+        return this;
+      },
+    };
+
+    // 1. Default excludeSelf=true + search with regex characters + pagination
+    await getTargetUserOptions(
+      {
+        query: { search: 'Ananya (SSO)', page: '2', pageSize: '10' },
+        user: { id: currentUserId.toString() },
+      },
+      mockRes,
+      () => {}
+    );
+
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.success, true);
+    assert.strictEqual(responseData.total, 1);
+    assert.strictEqual(responseData.page, 2);
+    assert.strictEqual(responseData.pageSize, 10);
+    assert.deepStrictEqual(responseData.data, [
+      {
+        userid: targetId,
+        name: 'Ananya Iyer',
+        designation: 'Senior Section Officer',
+      },
+    ]);
+
+    const firstPipeline = capturedPipelines[0];
+    assert.strictEqual(firstPipeline[0].$match.isActive, true);
+    assert.strictEqual(firstPipeline[0].$match._id.$ne.toString(), currentUserId.toString());
+    assert.strictEqual(firstPipeline[0].$match.$or.length, 2);
+    assert.ok(firstPipeline[0].$match.$or[0].name.test('Ananya (SSO)'));
+    assert.deepStrictEqual(firstPipeline[1].$sort, { name: 1, _id: 1 });
+    assert.strictEqual(firstPipeline[2].$facet.data[0].$skip, 10);
+    assert.strictEqual(firstPipeline[2].$facet.data[1].$limit, 10);
+    assert.deepStrictEqual(firstPipeline[2].$facet.data[2].$project, {
+      _id: 0,
+      userid: '$_id',
+      name: 1,
+      designation: 1,
+    });
+
+    // 2. excludeSelf=false should not filter out current user
+    await getTargetUserOptions(
+      {
+        query: { excludeSelf: 'false' },
+        user: { id: currentUserId.toString() },
+      },
+      mockRes,
+      () => {}
+    );
+
+    const secondPipeline = capturedPipelines[1];
+    assert.strictEqual(secondPipeline[0].$match._id, undefined);
+
+    User.aggregate = origAggregate;
   });
 });

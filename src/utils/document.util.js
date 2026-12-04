@@ -9,21 +9,23 @@ import {
   normalizePhone,
 } from './validator.util.js';
 
-export const VALID_PRIORITIES = [
-  'routine',
-  'urgent',
-  'immediate',
-  'most_immediate',
-  'out_today',
-];
+import {
+  VALID_PRIORITIES,
+  VALID_FORWARD_ACTIONS,
+  VALID_ACCESS_CONTROLS,
+  VALID_NATURES,
+  REVIEW_STATUSES_SHORT,
+  REVIEW_STATUSES,
+} from '../config/enums.js';
 
-export const VALID_FORWARD_ACTIONS = [
-  'approval_for_closure',
-  'approved',
-  'approved_for_closure',
-  'for_approval',
-  'forward',
-];
+export {
+  VALID_PRIORITIES,
+  VALID_FORWARD_ACTIONS,
+  VALID_ACCESS_CONTROLS,
+  VALID_NATURES,
+  REVIEW_STATUSES_SHORT,
+  REVIEW_STATUSES,
+};
 
 export const normalizePriority = (raw) => {
   if (!raw || typeof raw !== 'string') return '';
@@ -222,12 +224,309 @@ export const generateNextCompNo = async (Model) => {
   return String((result?.maxNum || 0) + 1);
 };
 
+/**
+ * Build single-roundtrip Document.aggregate pipeline scoping stages (replacing pre-fetch .distinct() calls).
+ */
+export const buildDocumentScopePipelineStages = ({
+  user,
+  baseMatch = {},
+  departmentId = null,
+  scope = '',
+  accessorId = null,
+  accessUserName = '',
+  includeMinistryAdmin = false,
+  includeCurrentHolder = false,
+  includeCreatedByForDeptAdmin = false,
+  employeeForwardAllAccess = false,
+}) => {
+  const toObjId = (val) =>
+    val && mongoose.Types.ObjectId.isValid(val) ? new mongoose.Types.ObjectId(val) : val;
+
+  const match = { ...baseMatch };
+  const stages = [{ $match: match }];
+
+  const userId = user?.id || user?._id;
+  const userObjId = toObjId(userId);
+  const targetDeptObjId = toObjId(user?.departmentId);
+
+  if (scope === 'created') {
+    match.createdBy = userObjId;
+  }
+
+  // Role-based access scoping
+  if (user?.role === 'super_admin') {
+    if (departmentId) {
+      match.departmentId = toObjId(departmentId);
+    }
+  } else if (includeMinistryAdmin && user?.role === 'ministry_admin' && user?.ministryId) {
+    if (departmentId) {
+      match.departmentId = toObjId(departmentId);
+    }
+    const ministryObjId = toObjId(user.ministryId);
+    stages.push(
+      {
+        $lookup: {
+          from: 'departments',
+          localField: 'departmentId',
+          foreignField: '_id',
+          pipeline: [
+            { $match: { ministryId: ministryObjId } },
+            { $project: { _id: 1 } },
+          ],
+          as: '_ministryDept',
+        },
+      },
+      { $match: { '_ministryDept.0': { $exists: true } } }
+    );
+  } else if (user?.role === 'department_admin') {
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                targetDepartmentId: targetDeptObjId,
+                isDeletedForDept: false,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_roleFwd',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
+            { '_roleFwd.0': { $exists: true } },
+            ...(includeCreatedByForDeptAdmin ? [{ createdBy: userObjId }] : []),
+          ],
+        },
+      }
+    );
+  } else {
+    // Employee (or default user) scoping via $lookup
+    const fwdMatch = {
+      $expr: { $eq: ['$documentId', '$$docId'] },
+      targetDepartmentId: targetDeptObjId,
+      isDeletedForDept: false,
+    };
+    if (!employeeForwardAllAccess) {
+      fwdMatch.accessControl = {
+        $in: user?.isAuthorizedOfficer
+          ? ['general', 'restricted', 'all_employees']
+          : ['general', 'all_employees'],
+      };
+    }
+
+    const originClause = {
+      departmentId: targetDeptObjId,
+      isDeletedForOriginDept: false,
+    };
+    if (!employeeForwardAllAccess) {
+      const originAccessList = ['general', 'all_employees', 'department_only'];
+      if (user?.isAuthorizedOfficer) {
+        originAccessList.push('restricted');
+      }
+      originClause.accessControl = { $in: originAccessList };
+    }
+
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            { $match: fwdMatch },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_roleFwd',
+        },
+      },
+      {
+        $lookup: {
+          from: 'documentpermissions',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                userId: userObjId,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_rolePerm',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            originClause,
+            { '_roleFwd.0': { $exists: true } },
+            { '_rolePerm.0': { $exists: true } },
+            { createdBy: userObjId },
+            ...(includeCurrentHolder ? [{ currentHolderId: userObjId }] : []),
+          ],
+        },
+      }
+    );
+  }
+
+  // e-Office inbox / sent scope filters via $lookup
+  if (scope === 'inbox') {
+    const targetOr = [
+      { targetUserId: userObjId },
+      ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
+    ];
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                isDeletedForDept: false,
+                $or: [
+                  { $and: [{ status: { $in: ['sent', 'resend'] } }, { $or: targetOr }] },
+                  { $and: [{ status: 'receive' }, { $or: [{ receivedBy: userObjId }, ...targetOr] }] },
+                ],
+              },
+            },
+            { $group: { _id: '$status' } },
+          ],
+          as: '_scopeInbox',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { '_scopeInbox._id': { $in: ['sent', 'resend'] } },
+            { currentHolderId: userObjId, '_scopeInbox._id': 'receive' },
+          ],
+        },
+      }
+    );
+  } else if (scope === 'sent') {
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                forwardedBy: userObjId,
+                status: { $in: ['sent', 'resend', 'receive'] },
+                isDeletedForDept: false,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_scopeSent',
+        },
+      },
+      { $match: { '_scopeSent.0': { $exists: true } } }
+    );
+  }
+
+  // Explicit accessorId filter
+  if (accessorId) {
+    const accessorObjId = toObjId(accessorId);
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentpermissions',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                userId: accessorObjId,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_accessorPerm',
+        },
+      },
+      { $match: { '_accessorPerm.0': { $exists: true } } }
+    );
+  }
+
+  // Filter by accessor or creator user name
+  if (accessUserName) {
+    const nameRegex = { $regex: accessUserName, $options: 'i' };
+    stages.push(
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'createdBy',
+          foreignField: '_id',
+          pipeline: [
+            { $match: { name: nameRegex } },
+            { $project: { _id: 1 } },
+          ],
+          as: '_matchedCreator',
+        },
+      },
+      {
+        $lookup: {
+          from: 'documentpermissions',
+          let: { docId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $eq: ['$documentId', '$$docId'] } } },
+            {
+              $lookup: {
+                from: 'users',
+                localField: 'userId',
+                foreignField: '_id',
+                pipeline: [
+                  { $match: { name: nameRegex } },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_u',
+              },
+            },
+            { $match: { '_u.0': { $exists: true } } },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_matchedPermUser',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { '_matchedCreator.0': { $exists: true } },
+            { '_matchedPermUser.0': { $exists: true } },
+          ],
+        },
+      }
+    );
+  }
+
+  return stages;
+};
+
 export default {
   generateNextFileNumber,
   generateNextReceiptNumber,
   generateNextCompNo,
   parseStringArray,
   parseAndValidateContactDetails,
+  buildDocumentScopePipelineStages,
   VALID_PRIORITIES,
   VALID_FORWARD_ACTIONS,
   normalizePriority,

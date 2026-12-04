@@ -1,20 +1,109 @@
+import mongoose from 'mongoose';
 import { Document } from '../models/document.model.js';
-import { Department } from '../models/department.model.js';
-import { DocumentForward } from '../models/document.forward.model.js';
-import { DocumentPermission } from '../models/document.permission.model.js';
 
 export const checkDocumentAccess = (requiredPermission = 'canView') => {
   return async (req, res, next) => {
     try {
       const { id } = req.params;
-      const document = await Document.findById(id);
+      const docObjectId = mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id;
 
-      if (!document) {
+      const userIdRaw = req.user.id || req.user._id;
+      const userIdStr = userIdRaw ? userIdRaw.toString() : null;
+      const userObjectId =
+        userIdStr && mongoose.Types.ObjectId.isValid(userIdStr) ? new mongoose.Types.ObjectId(userIdStr) : userIdStr;
+
+      const userDeptStr = req.user.departmentId ? req.user.departmentId.toString() : null;
+      const userDeptObjectId =
+        userDeptStr && mongoose.Types.ObjectId.isValid(userDeptStr)
+          ? new mongoose.Types.ObjectId(userDeptStr)
+          : userDeptStr;
+
+      // Single-roundtrip aggregation replacing up to 5 sequential DB queries
+      const pipeline = [{ $match: { _id: docObjectId } }];
+
+      if (req.user.role !== 'super_admin') {
+        if (req.user.role === 'ministry_admin' && req.user.ministryId) {
+          pipeline.push({
+            $lookup: {
+              from: 'departments',
+              localField: 'departmentId',
+              foreignField: '_id',
+              pipeline: [{ $project: { ministryId: 1 } }],
+              as: '_originDept',
+            },
+          });
+        }
+
+        const forwardOrClauses = [];
+        if (userObjectId) forwardOrClauses.push({ targetUserId: userObjectId });
+        if (userDeptObjectId) forwardOrClauses.push({ targetDepartmentId: userDeptObjectId });
+
+        if (forwardOrClauses.length > 0) {
+          pipeline.push({
+            $lookup: {
+              from: 'documentforwards',
+              let: { docId: '$_id' },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: { $eq: ['$documentId', '$$docId'] },
+                    status: 'receive',
+                    isDeletedForDept: false,
+                    $or: forwardOrClauses,
+                  },
+                },
+                {
+                  $project: {
+                    targetUserId: 1,
+                    targetDepartmentId: 1,
+                    accessControl: 1,
+                    targetAudience: 1,
+                  },
+                },
+              ],
+              as: '_accessForwards',
+            },
+          });
+        }
+
+        if (userObjectId) {
+          pipeline.push({
+            $lookup: {
+              from: 'documentpermissions',
+              let: { docId: '$_id' },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: { $eq: ['$documentId', '$$docId'] },
+                    userId: userObjectId,
+                  },
+                },
+                { $limit: 1 },
+                { $project: { permissions: 1 } },
+              ],
+              as: '_userPerms',
+            },
+          });
+        }
+      }
+
+      const [rawDoc] = await Document.aggregate(pipeline);
+
+      if (!rawDoc) {
         return res.status(404).json({
           success: false,
           message: 'Document not found',
         });
       }
+
+      const {
+        _originDept = [],
+        _accessForwards = [],
+        _userPerms = [],
+        ...docFields
+      } = rawDoc;
+      // Hydrate so downstream controllers calling req.document.save() continue working seamlessly
+      const document = typeof Document.hydrate === 'function' ? Document.hydrate(docFields) : docFields;
 
       // Super admin has unrestricted access to all files
       if (req.user.role === 'super_admin') {
@@ -31,7 +120,7 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
 
       // Ministry Admin has access to all documents belonging to departments within their ministry
       if (req.user.role === 'ministry_admin' && req.user.ministryId) {
-        const dept = await Department.findById(document.departmentId);
+        const dept = _originDept[0];
         if (dept && dept.ministryId?.toString() === req.user.ministryId.toString()) {
           req.document = document;
           req.userPermission = {
@@ -45,9 +134,6 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         }
       }
 
-      const userIdStr = req.user.id.toString();
-      const userDeptStr = req.user.departmentId ? req.user.departmentId.toString() : null;
-
       let hasAccess = false;
       let userPermission = {
         canView: false,
@@ -57,7 +143,7 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
       };
 
       // 1. Check Originating Department Access
-      const isOriginDept = userDeptStr && document.departmentId.toString() === userDeptStr;
+      const isOriginDept = userDeptStr && document.departmentId?.toString() === userDeptStr;
       if (isOriginDept && !document.isDeletedForOriginDept) {
         if (req.user.role === 'department_admin') {
           hasAccess = true;
@@ -91,14 +177,11 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         }
       }
 
-      // 2. Check Direct User Forward or Department Forward Access (requires file to be received)
+      // 2. Check Direct User Forward Access (requires file to be received)
       if (!hasAccess && userIdStr) {
-        const userForwardRecord = await DocumentForward.findOne({
-          documentId: document._id,
-          targetUserId: userIdStr,
-          status: 'receive',
-          isDeletedForDept: false,
-        });
+        const userForwardRecord = _accessForwards.find(
+          (f) => f.targetUserId && f.targetUserId.toString() === userIdStr
+        );
 
         if (userForwardRecord) {
           hasAccess = true;
@@ -113,12 +196,9 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
 
       // 3. Check Forwarded Departments Access via DocumentForward collection (requires file to be received)
       if (!hasAccess && userDeptStr) {
-        const forwardedRecord = await DocumentForward.findOne({
-          documentId: document._id,
-          targetDepartmentId: userDeptStr,
-          status: 'receive',
-          isDeletedForDept: false,
-        });
+        const forwardedRecord = _accessForwards.find(
+          (f) => f.targetDepartmentId && f.targetDepartmentId.toString() === userDeptStr
+        );
 
         if (forwardedRecord) {
           if (req.user.role === 'department_admin') {
@@ -153,12 +233,9 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         }
       }
 
-      // 3. Check Individual User Permission via DocumentPermission Collection (Pattern B: O(1) indexed lookup)
+      // 4. Check Individual User Permission via DocumentPermission Collection
       if (!hasAccess) {
-        const specificPermission = await DocumentPermission.findOne({
-          documentId: document._id,
-          userId: req.user.id,
-        });
+        const specificPermission = _userPerms[0];
 
         if (specificPermission) {
           hasAccess = true;

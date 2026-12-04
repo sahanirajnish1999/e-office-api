@@ -34,6 +34,7 @@ const documentRemarkSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
   }
 );

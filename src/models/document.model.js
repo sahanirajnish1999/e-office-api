@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { VALID_NATURES, VALID_PRIORITIES, VALID_ACCESS_CONTROLS } from '../config/enums.js';
 
 const documentSchema = new mongoose.Schema(
   {
@@ -19,7 +20,7 @@ const documentSchema = new mongoose.Schema(
     },
     nature: {
       type: String,
-      enum: ['electronic', 'physical'],
+      enum: VALID_NATURES,
       default: 'electronic',
       lowercase: true,
       trim: true,
@@ -42,7 +43,7 @@ const documentSchema = new mongoose.Schema(
     },
     priority: {
       type: String,
-      enum: ['routine', 'urgent', 'immediate', 'most_immediate', 'out_today'],
+      enum: VALID_PRIORITIES,
       default: 'routine',
       index: true,
     },
@@ -65,7 +66,7 @@ const documentSchema = new mongoose.Schema(
     ],
     accessControl: {
       type: String,
-      enum: ['general', 'restricted', 'confidential', 'secret'],
+      enum: VALID_ACCESS_CONTROLS,
       default: 'general',
       index: true,
     },
@@ -193,6 +194,7 @@ const documentSchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
     toJSON: {
       virtuals: true,

@@ -111,7 +111,6 @@ export const getRemarksByDocument = async (req, res, next) => {
             { $unwind: { path: '$userId', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
               },
             },
             {

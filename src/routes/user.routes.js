@@ -9,6 +9,7 @@ import {
   superAdminUpdatePermissions,
   deptAdminUpdatePermissions,
   getUserDashboardSummary,
+  getTargetUserOptions,
 } from '../controllers/user.controller.js';
 import { authenticateToken } from '../middlewares/auth.middleware.js';
 import { authorizeRoles } from '../middlewares/role.middleware.js';
@@ -33,6 +34,7 @@ router.post('/department/:userId/permissions', authorizeRoles('department_admin'
 // Profile and user queries
 router.get('/profile', checkPermission('canViewProfile'), getProfile);
 router.get('/dashboard-summary', getUserDashboardSummary);
+router.get('/target-user-options', getTargetUserOptions);
 router.post('/last-active', updateLastActiveTime);
 router.get('/counts', authorizeRoles('super_admin', 'ministry_admin'), getUserCounts);
 router.get('/', authorizeRoles('super_admin', 'ministry_admin'), listUsers);
