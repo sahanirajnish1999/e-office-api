@@ -5692,7 +5692,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const { Department } = await import('../src/models/department.model.js');
     const { User } = await import('../src/models/user.model.js');
     const { Notification } = await import('../src/models/notification.model.js');
-    const { createReceipt, forwardReceipt, listReceipts } = await import(
+    const { createReceipt, forwardReceipt, getReceipts } = await import(
       '../src/controllers/receipt.controller.js'
     );
 
@@ -5815,8 +5815,8 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.strictEqual(storedMovements[0].toUserId, targetUserId);
     assert.strictEqual(storedReceipt.currentHolderId, targetUserId);
 
-    // 4. listReceipts scope=sent queries receiptmovements via $lookup and scope=created filters by createdBy
-    await listReceipts(
+    // 4. getReceipts scope=sent queries receiptmovements via $lookup and scope=created filters by createdBy
+    await getReceipts(
       {
         query: { scope: 'sent' },
         user: { id: userId, role: 'super_admin' },
@@ -5829,7 +5829,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.ok(capturedReceiptPipeline.some((s) => s.$lookup?.from === 'receiptmovements' && s.$lookup?.as === '_userMovs'));
     assert.ok(capturedReceiptPipeline.some((s) => s.$match?.['_userMovs.isFrom'] === true));
 
-    await listReceipts(
+    await getReceipts(
       {
         query: { scope: 'created' },
         user: { id: userId, role: 'super_admin' },
@@ -5840,7 +5840,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(capturedReceiptPipeline[0].$match.createdBy.toString(), userId);
 
-    await listReceipts(
+    await getReceipts(
       {
         query: { scope: 'all' },
         user: { id: userId, role: 'super_admin' },
@@ -5866,7 +5866,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const { ReceiptMovement } = await import('../src/models/receipt.movement.model.js');
     const { User } = await import('../src/models/user.model.js');
     const { Notification } = await import('../src/models/notification.model.js');
-    const { forwardReceipt, listReceipts } = await import('../src/controllers/receipt.controller.js');
+    const { forwardReceipt, getReceipts } = await import('../src/controllers/receipt.controller.js');
 
     const origReceiptFindById = Receipt.findById;
     const origReceiptAggregate = Receipt.aggregate;
@@ -5986,7 +5986,7 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.ok(notifications[1].title.startsWith('CC Receipt Forwarded:'));
 
     // 4. CC recipient sees live receipt in inbox/cc with isCcCopy: true via single Receipt.aggregate
-    await listReceipts(
+    await getReceipts(
       {
         query: { scope: 'inbox' },
         user: { id: ccUser1, role: 'employee' },
@@ -6007,9 +6007,9 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     Notification.insertMany = origNotifInsertMany;
   });
 
-  it('lists all receipts scoped by role in listAdminReceipts (super_admin, ministry_admin, department_admin) and blocks employee', async () => {
+  it('lists all receipts scoped by role in getReceipts (isAdmin=true) and fetches single receipt via receiptId', async () => {
     const { Receipt } = await import('../src/models/receipt.model.js');
-    const { listAdminReceipts } = await import('../src/controllers/receipt.controller.js');
+    const { getReceipts } = await import('../src/controllers/receipt.controller.js');
 
     let statusCode = 0;
     let responseData = null;
@@ -6030,18 +6030,18 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     const dId = new mongoose.Types.ObjectId();
     const uId = new mongoose.Types.ObjectId();
 
-    // 1. Employee blocked with 403
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    // 1. Employee blocked with 403 when isAdmin=true
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 403);
 
     // 2. Super Admin sees all (or optional ministryId / departmentId)
-    await listAdminReceipts({ query: { ministryId: mId.toString(), status: 'inbox' }, user: { id: uId, role: 'super_admin' } }, mockRes, () => {});
+    await getReceipts({ query: { isAdmin: 'true', ministryId: mId.toString(), status: 'inbox' }, user: { id: uId, role: 'super_admin' } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
     assert.strictEqual(capturedPipeline[0].$match.ministryId.toString(), mId.toString());
     assert.strictEqual(capturedPipeline[0].$match.status, 'inbox');
 
     // 3. Ministry Admin scoped to user.ministryId + its departments via single-roundtrip $lookup
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'ministry_admin', ministryId: mId } }, mockRes, () => {});
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'ministry_admin', ministryId: mId } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
     assert.ok(capturedPipeline.some((s) => s.$lookup?.from === 'departments' && s.$lookup?.as === '_minDept'));
     const minMatch = capturedPipeline.find((s) => Array.isArray(s.$match?.$or) && s.$match.$or.some((o) => o.ministryId));
@@ -6049,10 +6049,30 @@ describe('Modular Receipt Split (Receipt + ReceiptFile + ReceiptMovement)', () =
     assert.strictEqual(minMatch.$match.$or[0].ministryId.toString(), mId.toString());
 
     // 4. Department Admin scoped to user.departmentId
-    await listAdminReceipts({ query: {}, user: { id: uId, role: 'department_admin', departmentId: dId } }, mockRes, () => {});
+    await getReceipts({ query: { isAdmin: 'true' }, user: { id: uId, role: 'department_admin', departmentId: dId } }, mockRes, () => {});
     assert.strictEqual(statusCode, 200);
     assert.ok(Array.isArray(capturedPipeline[0].$match.$or));
     assert.strictEqual(capturedPipeline[0].$match.$or[0].departmentId.toString(), dId.toString());
+
+    // 5. Invalid receiptId returns 400
+    await getReceipts({ query: { receiptId: 'bad-id' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 400);
+
+    // 6. Valid receiptId returns single receipt details (and overrides isAdmin)
+    const rId = new mongoose.Types.ObjectId();
+    Receipt.aggregate = async (pipeline) => {
+      capturedPipeline = pipeline;
+      return [{ _id: rId, receiptNumber: 'MOR/ENG/2026/R-001', movements: [] }];
+    };
+    await getReceipts({ query: { receiptId: rId.toString(), isAdmin: 'true' }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 200);
+    assert.strictEqual(responseData.data.receiptNumber, 'MOR/ENG/2026/R-001');
+    assert.strictEqual(capturedPipeline[0].$match._id.toString(), rId.toString());
+
+    // 7. Missing receiptId returns 404
+    Receipt.aggregate = async () => [];
+    await getReceipts({ query: { receiptId: rId.toString() }, user: { id: uId, role: 'employee' } }, mockRes, () => {});
+    assert.strictEqual(statusCode, 404);
 
     Receipt.aggregate = origAggregate;
   });
