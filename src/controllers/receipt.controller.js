@@ -1122,10 +1122,144 @@ export const closeReceipt = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/receipts/:id/forward/:movementId/recall (or POST /api/receipts/:id/recall)
+ * Pull back an unreceived receipt forward before the recipient accepts/opens it.
+ */
+export const recallReceiptForward = async (req, res, next) => {
+  try {
+    const { id, movementId } = req.params;
+    const { remarks = '' } = req.body || {};
+
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid receipt id' });
+    }
+    if (movementId && !isValidObjectId(movementId)) {
+      return res.status(400).json({ success: false, message: 'Invalid movement id' });
+    }
+
+    const cleanRemarks = String(remarks || '').trim();
+    if (!cleanRemarks) {
+      return res.status(400).json({
+        success: false,
+        message: 'Remarks are required to recall a forwarded receipt',
+      });
+    }
+    if (cleanRemarks.length > 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Remarks cannot exceed 1000 characters',
+      });
+    }
+
+    const receipt = await Receipt.findById(id);
+    if (!receipt) {
+      return res.status(404).json({ success: false, message: 'Receipt not found' });
+    }
+    if (receipt.status === 'closed') {
+      return res.status(400).json({ success: false, message: 'Closed receipt cannot be recalled' });
+    }
+
+    const movementQuery = movementId
+      ? ReceiptMovement.findOne({ _id: movementId, receiptId: receipt._id })
+      : ReceiptMovement.findOne({ receiptId: receipt._id, status: 'sent' }).sort({ sentAt: -1 });
+    const movement = await movementQuery;
+
+    if (!movement) {
+      return res.status(404).json({ success: false, message: 'Receipt forward movement not found' });
+    }
+
+    const userId = req.user.id || req.user._id;
+    if (movement.fromUserId?.toString() !== userId?.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Not authorized to recall this receipt forward',
+      });
+    }
+
+    if (movement.status === 'received') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot recall a receipt that has already been received by the recipient',
+      });
+    }
+    if (movement.status === 'recalled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Receipt forward has already been recalled',
+      });
+    }
+
+    if (!isUnmockedOffline(ReceiptMovement, 'findOne') && movement.sentAt) {
+      const newerMovement = await ReceiptMovement.findOne({
+        receiptId: receipt._id,
+        _id: { $ne: movement._id },
+        sentAt: { $gt: movement.sentAt },
+      });
+      if (newerMovement && newerMovement._id?.toString() !== movement._id?.toString()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cannot recall: a newer forward already exists for this receipt',
+        });
+      }
+    }
+
+    movement.status = 'recalled';
+    movement.recalledAt = new Date();
+    movement.remarks = cleanRemarks;
+    await movement.save();
+
+    receipt.currentHolderId = movement.fromUserId;
+    if (receipt.status !== 'attached') {
+      receipt.status = 'created';
+    }
+    await receipt.save();
+
+    const targetUsers = [
+      movement.toUserId,
+      ...(Array.isArray(movement.ccUsers) ? movement.ccUsers : []),
+    ].filter(Boolean);
+
+    if (targetUsers.length > 0 && !isUnmockedOffline(Notification, 'updateMany')) {
+      await Notification.updateMany(
+        {
+          fileReferenceNumber: receipt.receiptNumber,
+          targetUser: { $in: targetUsers },
+          status: 'active',
+        },
+        { $set: { status: 'dismissed' } }
+      ).catch((err) => {
+        console.warn('Warning dismissing receipt forward notifications on recall:', err.message);
+      });
+    }
+
+    let populatedMovement = movement;
+    if (!isUnmockedOffline(ReceiptMovement, 'findById')) {
+      const found = await ReceiptMovement.findById(movement._id)
+        .populate('fromUserId', 'name email employeeId designation')
+        .populate('toUserId', 'name email employeeId designation')
+        .populate('ccUsers', 'name email employeeId designation');
+      if (found) populatedMovement = found;
+    }
+
+    const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
+    responseData.movement = populatedMovement;
+
+    res.status(200).json({
+      success: true,
+      message: `Receipt '${receipt.receiptNumber}' forward recalled successfully`,
+      data: responseData,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export default {
   createReceipt,
   getReceipts,
   forwardReceipt,
+  recallReceiptForward,
   getReceiptMovements,
   createFileFromReceipt,
   closeReceipt,
