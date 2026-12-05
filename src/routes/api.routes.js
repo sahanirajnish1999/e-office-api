@@ -13,6 +13,7 @@ import documentWorkflowStatusRoutes from './document.workflow.status.routes.js';
 import userStatusRoutes from './user.status.routes.js';
 import documentOptionRoutes from './document.option.routes.js';
 import receiptRoutes from './receipt.routes.js';
+import noteRoutes from './note.routes.js';
 
 const router = Router();
 
@@ -30,5 +31,6 @@ router.use('/notifications', notificationRoutes);
 router.use('/user-status', userStatusRoutes);
 router.use('/document-options', documentOptionRoutes);
 router.use('/receipts', receiptRoutes);
+router.use('/notes', noteRoutes);
 
 export default router;
