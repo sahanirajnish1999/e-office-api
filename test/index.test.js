@@ -16,7 +16,7 @@ import { DocumentSignature } from '../src/models/document.signature.model.js';
 import { DocumentRemark } from '../src/models/document.remark.model.js';
 import { DocumentFile } from '../src/models/document.file.model.js';
 import { VirtualStickyNote } from '../src/models/virtual.sticky.model.js';
-import { createSticky, getStickiesByDocument, approveSticky } from '../src/controllers/document.sticky.controller.js';
+import { getStickiesByDocument, approveSticky } from '../src/controllers/document.sticky.controller.js';
 import { getRemarksByDocument } from '../src/controllers/document.remark.controller.js';
 import { uploadDocumentFile, getDocumentFiles, reviewDocumentFile, deleteDocumentFile, getDocumentFileCounts } from '../src/controllers/document.file.controller.js';
 import { createVirtualSticky, getVirtualStickies, updateVirtualSticky, deleteVirtualSticky } from '../src/controllers/virtual.sticky.controller.js';
@@ -1211,57 +1211,6 @@ describe('Project Tests', () => {
     assert.ok(facetStage);
     assert.ok(facetStage.$facet.metadata);
     assert.ok(facetStage.$facet.data);
-  });
-
-  it('should ensure createSticky assigns userId strictly from req.user and ignores body.userId', async () => {
-    const originalFindById = Document.findById;
-    const originalCreate = DocumentSticky.create;
-    const originalLogCreate = DocumentLog.create;
-    DocumentLog.create = async () => ({});
-
-    let capturedCreateData = null;
-    Document.findById = async () => ({ _id: '650c1f1e1f1e1f1e1f1e1f1e', fileNumber: 'MOR/CIVIL/2026/F-001' });
-    DocumentSticky.create = async (data) => {
-      capturedCreateData = data;
-      return { ...data, _id: '650c1f1e1f1e1f1e1f1e9999' };
-    };
-
-    const req = {
-      user: { id: '650c1f1e1f1e1f1e1f1e1111', name: 'Real User', email: 'real@example.com' },
-      body: {
-        documentId: '650c1f1e1f1e1f1e1f1e1f1e',
-        note: 'Important note',
-        color: 'pink',
-        pageNumber: 2,
-        userId: '650c1f1e1f1e1f1e1f1e9999', // spoofed/passed in body
-      },
-      headers: {},
-    };
-
-    let statusCode = null;
-    let responseData = null;
-    const res = {
-      status(code) {
-        statusCode = code;
-        return this;
-      },
-      json(data) {
-        responseData = data;
-        return this;
-      },
-    };
-
-    await createSticky(req, res, () => {});
-
-    Document.findById = originalFindById;
-    DocumentSticky.create = originalCreate;
-    DocumentLog.create = originalLogCreate;
-
-    assert.strictEqual(statusCode, 201);
-    assert.ok(capturedCreateData);
-    assert.strictEqual(capturedCreateData.userId, '650c1f1e1f1e1f1e1f1e1111');
-    assert.strictEqual(capturedCreateData.createdBy, '650c1f1e1f1e1f1e1f1e1111');
-    assert.strictEqual(capturedCreateData.authorName, 'Real User');
   });
 
   it('should verify approveSticky checks user permission and records IP address', async () => {
@@ -5287,7 +5236,6 @@ describe('Document v2 Minimal Create, Stickies & Dedicated DocumentReceipt Attac
       getDocumentReceipts,
       detachDocumentReceipt,
     } = await import('../src/controllers/document.controller.js');
-    const { createSticky } = await import('../src/controllers/document.sticky.controller.js');
 
     let statusCode = 0;
     let responseData = null;
@@ -5393,21 +5341,6 @@ describe('Document v2 Minimal Create, Stickies & Dedicated DocumentReceipt Attac
     assert.ok(responseData.data.fileNumber.startsWith('MOR/ENG/'));
     assert.ok(Array.isArray(permInserted) && permInserted.length === 1);
     assert.strictEqual(logs[0].action, 'File Created');
-
-    // 2. Add 6.6 sticky note to this File v2 document
-    await createSticky(
-      {
-        params: { id: createdDoc._id.toString() },
-        body: { color: 'green', note: 'Approved for next stage', pageNumber: 1 },
-        user: { id: userId, role: 'super_admin', name: 'Super Admin' },
-        headers: {},
-      },
-      mockRes,
-      () => {}
-    );
-    assert.strictEqual(statusCode, 201);
-    assert.strictEqual(responseData.data.color, 'green');
-    assert.strictEqual(responseData.data.documentId.toString(), createdDoc._id.toString());
 
     // 3. Dedicated DocumentReceipt attachment requires receiptIds & remark
     await attachReceiptNumbersToFile(

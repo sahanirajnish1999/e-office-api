@@ -94,12 +94,8 @@ router.get('/', checkPermission('canViewMyFiles'), searchAndListDocuments);
 router.get('/logs', authorizeRoles('super_admin', 'ministry_admin'), getAllDocumentLogs);
 router.get('/files/counts', authorizeRoles('super_admin', 'ministry_admin'), getDocumentFileCounts);
 router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts);
-router.get('/counts', checkPermission('canViewMyFiles'), getMyDocumentCounts);
-router.get('/dashboard-summary', getUserDashboardSummary);
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
-router.get('/alphabetical-index', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
 router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments);
-router.get('/preserved', checkPermission('canViewMyFiles'), listArchivedDocuments);
 router.get('/forward/pending-receipt', getPendingReceiptForwards);
 router.get('/:id', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentById);
 router.put('/:id/contact', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), upsertDocumentContact);
@@ -251,7 +247,6 @@ router.patch(
 // 7. Deletions, Retention & Withdrawals
 router.patch('/:id/withdraw', checkPermission('canWithdrawFile'), checkDocumentAccess('canView'), withdrawFile);
 router.patch('/:id/archive', checkDocumentAccess('canView'), archiveDocument);
-router.patch('/:id/preserve', checkDocumentAccess('canView'), archiveDocument);
 router.delete('/:id/my-access', checkPermission('canDeletePartial'), checkDocumentAccess('canView'), employeeSelfDelete);
 router.delete(
   '/:id/department',

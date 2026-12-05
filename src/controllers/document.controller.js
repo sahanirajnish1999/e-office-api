@@ -2283,13 +2283,9 @@ export const addSticky = async (req, res, next) => {
       req,
     });
 
-    const allStickies = await DocumentSticky.find({ documentId: document._id }).sort({ createdAt: -1 });
-
     res.status(201).json({
       success: true,
-      message: 'Virtual sticky note added successfully',
-      data: allStickies,
-      sticky: newSticky,
+      message: 'Sticky note added successfully',
     });
   } catch (error) {
     next(error);

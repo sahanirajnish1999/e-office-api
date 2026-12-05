@@ -20,7 +20,6 @@ router.post('/', upload.single('file'), handleMulterError, autoCleanupOnError, c
 router.get('/', getReceipts);
 router.post('/:id/forward', forwardReceipt);
 router.post('/:id/forward/:movementId/recall', recallReceiptForward);
-router.post('/:id/recall', recallReceiptForward);
 router.get('/:id/movements', getReceiptMovements);
 router.post('/:id/create-file', createFileFromReceipt);
 router.patch('/:id/close', closeReceipt);
