@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { REVIEW_STATUSES_SHORT } from '../config/enums.js';
 
 const documentStickySchema = new mongoose.Schema(
   {
@@ -43,7 +44,7 @@ const documentStickySchema = new mongoose.Schema(
     // Approval tracking
     status: {
       type: String,
-      enum: ['pending', 'approve', 'reject'],
+      enum: REVIEW_STATUSES_SHORT,
       default: 'pending',
       index: true,
     },
@@ -102,6 +103,7 @@ const documentStickySchema = new mongoose.Schema(
     },
   },
   {
+    id: false,
     timestamps: true,
   }
 );

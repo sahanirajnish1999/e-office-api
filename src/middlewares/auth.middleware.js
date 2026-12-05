@@ -23,14 +23,26 @@ export const authenticateToken = async (req, res, next) => {
   }
 
   try {
-    // Database query ensures freshest status, role, and granular permissions
-    const user = await User.findById(decoded.id);
+    // Lean read without sensitive auth fields; falls back cleanly for plain mock stubs
+    const userQuery = User.findById(decoded.id);
+    const selectedQuery =
+      typeof userQuery?.select === 'function'
+        ? userQuery.select('-password -passwordResetToken -passwordResetExpires')
+        : userQuery;
+    const user =
+      typeof selectedQuery?.lean === 'function'
+        ? await selectedQuery.lean()
+        : await selectedQuery;
 
     if (!user) {
       return res.status(401).json({
         success: false,
         message: 'User no longer exists',
       });
+    }
+
+    if (user && !user.id && user._id) {
+      user.id = user._id.toString();
     }
 
     if (user.isActive === false) {

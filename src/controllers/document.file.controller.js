@@ -155,7 +155,6 @@ export const getDocumentFiles = async (req, res, next) => {
             { $unwind: { path: '$approvedBy', preserveNullAndEmptyArrays: true } },
             {
               $addFields: {
-                id: '$_id',
               },
             },
             {

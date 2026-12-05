@@ -3,12 +3,11 @@ import { User } from '../models/user.model.js';
 import { Department } from '../models/department.model.js';
 import { Ministry } from '../models/ministry.model.js';
 import { Document } from '../models/document.model.js';
-import { DocumentForward } from '../models/document.forward.model.js';
-import { DocumentPermission } from '../models/document.permission.model.js';
 import { Notification } from '../models/notification.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { sendAccountCreatedEmail } from '../utils/mail.util.js';
 import { generateNextEmployeeId, validatePermissionsInput } from '../utils/user.util.js';
+import { buildDocumentScopePipelineStages } from '../utils/document.util.js';
 import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
 
 /**
@@ -639,75 +638,24 @@ export const listUsers = async (req, res, next) => {
 export const getUserDashboardSummary = async (req, res, next) => {
   try {
     const userId = req.user.id || req.user._id;
-    const userDeptId = req.user.departmentId;
     const userRole = req.user.role;
-
     const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
-    const targetDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
 
-    let accessConditions = null;
-
-    if (userRole === 'super_admin') {
-      accessConditions = null;
-    } else if (userRole === 'department_admin') {
-      const forwardedDocIds = await DocumentForward.distinct('documentId', {
-        targetDepartmentId: targetDeptObjId,
-        isDeletedForDept: false,
-      });
-
-      accessConditions = [
-        { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
-        { _id: { $in: forwardedDocIds } },
-        { createdBy: userObjId },
-      ];
-    } else {
-      // Employee scoping
-      const userPermittedDocIds = await DocumentPermission.distinct('documentId', {
-        userId: userObjId,
-      });
-
-      const fwdFilter = {
-        targetDepartmentId: targetDeptObjId,
-        isDeletedForDept: false,
-      };
-      if (!req.user.isAuthorizedOfficer) {
-        fwdFilter.accessControl = { $in: ['general', 'all_employees'] };
-      } else {
-        fwdFilter.accessControl = { $in: ['general', 'restricted', 'all_employees'] };
-      }
-      const forwardedDocIds = await DocumentForward.distinct('documentId', fwdFilter);
-
-      const originDeptAccessList = ['general', 'all_employees', 'department_only'];
-      if (req.user.isAuthorizedOfficer) {
-        originDeptAccessList.push('restricted');
-      }
-
-      accessConditions = [
-        {
-          departmentId: targetDeptObjId,
-          isDeletedForOriginDept: false,
-          accessControl: { $in: originDeptAccessList },
-        },
-        { _id: { $in: forwardedDocIds } },
-        { _id: { $in: userPermittedDocIds } },
-        { createdBy: userObjId },
-      ];
-    }
-
-    const baseMatch = {
-      status: { $ne: 'withdrawn' },
-      ...(accessConditions ? { $or: accessConditions } : {}),
-    };
+    const docScopeStages = buildDocumentScopePipelineStages({
+      user: req.user,
+      baseMatch: { status: { $ne: 'withdrawn' } },
+      includeCreatedByForDeptAdmin: true,
+    });
 
     const canApprove =
       userRole === 'super_admin' ||
       userRole === 'department_admin' ||
       Boolean(req.user.permissions?.canViewApprovals);
 
-    // Run Document pipeline and Notification pipeline concurrently
+    // Run single-roundtrip Document aggregation (with $lookup scoping) and Notification pipeline
     const [docMetricsResult, notifMetricsResult] = await Promise.all([
       Document.aggregate([
-        { $match: baseMatch },
+        ...docScopeStages,
         {
           $facet: {
             totalFileAccessCount: [
@@ -718,13 +666,21 @@ export const getUserDashboardSummary = async (req, res, next) => {
                   {
                     $lookup: {
                       from: 'documentfiles',
-                      localField: '_id',
-                      foreignField: 'documentId',
+                      let: { docId: '$_id' },
+                      pipeline: [
+                        {
+                          $match: {
+                            $expr: { $eq: ['$documentId', '$$docId'] },
+                            status: 'pending',
+                          },
+                        },
+                        { $limit: 1 },
+                        { $project: { _id: 1 } },
+                      ],
                       as: 'attachedFiles',
                     },
                   },
-                  { $unwind: '$attachedFiles' },
-                  { $match: { 'attachedFiles.status': 'pending' } },
+                  { $match: { 'attachedFiles.0': { $exists: true } } },
                   { $count: 'count' },
                 ]
               : [{ $match: { _id: null } }, { $count: 'count' }],
@@ -757,6 +713,81 @@ export const getUserDashboardSummary = async (req, res, next) => {
         totalSelfNotificationCount,
       },
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Get lightweight paginated target user options for File Forward (To) and Receipt (To / CC)
+ * Route: GET /api/users/target-user-options
+ */
+export const getTargetUserOptions = async (req, res, next) => {
+  try {
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+    const { search, q, excludeSelf = 'true' } = req.query;
+
+    const matchStage = { isActive: true };
+
+    // Role-based user scope
+    const { role, ministryId, departmentId } = req.user || {};
+    if (role === 'ministry_admin') {
+      if (!ministryId) {
+        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+      }
+      matchStage.ministryId = new mongoose.Types.ObjectId(ministryId);
+    } else if (role === 'department_admin' || role === 'employee') {
+      if (!departmentId) {
+        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+      }
+      matchStage.departmentId = new mongoose.Types.ObjectId(departmentId);
+    }
+
+    const currentUserId = req.user?.id || req.user?._id;
+    if (String(excludeSelf).toLowerCase() !== 'false' && currentUserId && isValidObjectId(currentUserId)) {
+      matchStage._id = { $ne: new mongoose.Types.ObjectId(currentUserId) };
+    }
+
+    const searchText = String(search || q || '').trim();
+    if (searchText) {
+      const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      matchStage.$or = [{ name: regex }, { designation: regex }];
+    }
+
+    const [result] = await User.aggregate([
+      { $match: matchStage },
+      { $sort: { name: 1, _id: 1 } },
+      {
+        $facet: {
+          metadata: [{ $count: 'total' }],
+          data: [
+            { $skip: skip },
+            { $limit: pageSize },
+            {
+              $project: {
+                _id: 0,
+                userid: '$_id',
+                name: 1,
+                designation: 1,
+              },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const total = result?.metadata?.[0]?.total || 0;
+    const data = result?.data || [];
+
+    return res.status(200).json(
+      formatPaginatedResponse({
+        total,
+        page,
+        pageSize,
+        data,
+      })
+    );
   } catch (error) {
     next(error);
   }
