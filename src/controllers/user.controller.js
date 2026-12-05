@@ -729,6 +729,20 @@ export const getTargetUserOptions = async (req, res, next) => {
 
     const matchStage = { isActive: true };
 
+    // Role-based user scope
+    const { role, ministryId, departmentId } = req.user || {};
+    if (role === 'ministry_admin') {
+      if (!ministryId) {
+        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+      }
+      matchStage.ministryId = new mongoose.Types.ObjectId(ministryId);
+    } else if (role === 'department_admin' || role === 'employee') {
+      if (!departmentId) {
+        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+      }
+      matchStage.departmentId = new mongoose.Types.ObjectId(departmentId);
+    }
+
     const currentUserId = req.user?.id || req.user?._id;
     if (String(excludeSelf).toLowerCase() !== 'false' && currentUserId && isValidObjectId(currentUserId)) {
       matchStage._id = { $ne: new mongoose.Types.ObjectId(currentUserId) };
