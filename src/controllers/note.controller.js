@@ -42,6 +42,13 @@ export const createNote = async (req, res, next) => {
       });
     }
 
+    if (uniqueRecipientIds.includes(String(req.user.id))) {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot send a note to yourself',
+      });
+    }
+
     const scopeFilter = getRoleScopeFilter(req.user);
     if (!scopeFilter) {
       return res.status(403).json({
