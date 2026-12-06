@@ -14,18 +14,26 @@ app.use(morgan('dev'));
 // CORS configuration (reads allowed origin(s) from FRONTEND_URL)
 app.use(corsMiddleware);
 
-// Body parsers: fast-path standard JSON and only strip inline comments when present (e.g. Postman)
+const stripJsonComments = (text) =>
+  text.replace(
+    /"(?:\\.|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/.*$/gm,
+    (match) => (match.startsWith('"') ? match : '')
+  );
+
+// Body parsers: fast-path standard JSON and only strip inline comments outside strings when needed
 app.use(express.text({ type: ['application/json', 'text/plain'] }));
 app.use((req, res, next) => {
   if (typeof req.body === 'string' && req.body.trim()) {
     try {
-      const hasComments = req.body.includes('//') || req.body.includes('/*');
-      const source = hasComments
-        ? req.body.replace(/\/\*[\s\S]*?\*\/|([^:]|^)\/\/.*$/gm, '$1')
-        : req.body;
-      req.body = source.trim() ? JSON.parse(source) : {};
-    } catch (err) {
-      return next(err);
+      req.body = JSON.parse(req.body);
+    } catch {
+      try {
+        const stripped = stripJsonComments(req.body).trim();
+        req.body = stripped ? JSON.parse(stripped) : {};
+      } catch (err) {
+        err.status = 400;
+        return next(err);
+      }
     }
   }
   next();
@@ -34,7 +42,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Serve uploaded files statically
-app.use('/uploads', express.static(path.resolve(process.cwd(), appConfig.uploadDir)));
+app.use('/uploads', express.static(path.resolve(process.cwd(), appConfig.uploadDir || 'uploads')));
 
 // Root health check endpoint
 app.get('/', (req, res) => {
