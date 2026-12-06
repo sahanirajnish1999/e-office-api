@@ -39,7 +39,7 @@ export const getMailTransporter = async () => {
     process.argv?.includes('--test')
   ) {
     transporter = {
-      sendMail: async (mailOptions) => ({
+      sendMail: async (_mailOptions) => ({
         messageId: 'mock-test-message-id-' + Date.now(),
       }),
       verify: async () => true,

@@ -226,7 +226,7 @@ export const forgotPassword = async (req, res, next) => {
         message: 'Password reset token sent to your email',
         previewUrl: emailResult.previewUrl, // Provided for Ethereal email testing
       });
-    } catch (mailError) {
+    } catch (_mailError) {
       user.passwordResetToken = undefined;
       user.passwordResetExpires = undefined;
       await user.save({ validateBeforeSave: false });

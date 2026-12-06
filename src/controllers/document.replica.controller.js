@@ -12,7 +12,6 @@ import { isValidObjectId } from '../utils/validator.util.js';
  */
 export const createReplica = async (req, res, next) => {
   try {
-    const { id } = req.params; // parent document id
     const { title, proposedChanges } = req.body;
 
     if (!title || !proposedChanges) {

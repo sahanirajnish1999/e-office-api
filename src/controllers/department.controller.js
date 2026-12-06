@@ -2,7 +2,6 @@ import mongoose from 'mongoose';
 import { Department } from '../models/department.model.js';
 import { Ministry } from '../models/ministry.model.js';
 import { User } from '../models/user.model.js';
-import { Document } from '../models/document.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
 
