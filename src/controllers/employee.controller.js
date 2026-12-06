@@ -1,10 +1,23 @@
-import mongoose from 'mongoose';
-import { User } from '../models/user.model.js';
-import { Department } from '../models/department.model.js';
-import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
-import { sendAccountCreatedEmail } from '../utils/mail.util.js';
-import { generateNextEmployeeId, validatePermissionsInput } from '../utils/user.util.js';
-import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
+import mongoose from "mongoose";
+import { User } from "../models/user.model.js";
+import { Department } from "../models/department.model.js";
+import {
+  getPaginationParams,
+  formatPaginatedResponse,
+} from "../utils/pagination.util.js";
+import { sendAccountCreatedEmail } from "../utils/mail.util.js";
+import {
+  generateNextEmployeeId,
+  validatePermissionsInput,
+  resolveProfileImageValue,
+} from "../utils/user.util.js";
+import {
+  isValidEmail,
+  normalizeEmail,
+  isValidPhone,
+  normalizePhone,
+  isValidObjectId,
+} from "../utils/validator.util.js";
 
 export { generateNextEmployeeId };
 
@@ -18,6 +31,7 @@ export const createEmployee = async (req, res, next) => {
       employeeId,
       phone,
       designation,
+      profileImage,
       isAuthorizedOfficer,
       permissions,
     } = req.body;
@@ -25,7 +39,7 @@ export const createEmployee = async (req, res, next) => {
     if (!name || !email || !password) {
       return res.status(400).json({
         success: false,
-        message: 'Name, email, and password are required',
+        message: "Name, email, and password are required",
       });
     }
 
@@ -41,7 +55,8 @@ export const createEmployee = async (req, res, next) => {
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email address (e.g. employee@example.com)',
+        message:
+          "Please provide a valid email address (e.g. employee@example.com)",
       });
     }
 
@@ -49,7 +64,8 @@ export const createEmployee = async (req, res, next) => {
     if (normalizedPhone && !isValidPhone(normalizedPhone)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+        message:
+          "Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)",
       });
     }
 
@@ -57,31 +73,33 @@ export const createEmployee = async (req, res, next) => {
     let targetDeptId = req.user.departmentId;
 
     // Super admin or Ministry admin can specify a departmentId explicitly
-    if (req.user.role === 'super_admin') {
+    if (req.user.role === "super_admin") {
       if (!departmentId) {
         return res.status(400).json({
           success: false,
-          message: 'Super Admin must specify a departmentId to assign the employee',
+          message:
+            "Super Admin must specify a departmentId to assign the employee",
         });
       }
       if (!isValidObjectId(departmentId)) {
         return res.status(400).json({
           success: false,
-          message: 'Invalid departmentId format',
+          message: "Invalid departmentId format",
         });
       }
       targetDeptId = departmentId;
-    } else if (req.user.role === 'ministry_admin') {
+    } else if (req.user.role === "ministry_admin") {
       if (!departmentId) {
         return res.status(400).json({
           success: false,
-          message: 'Ministry Admin must specify a departmentId to assign the employee',
+          message:
+            "Ministry Admin must specify a departmentId to assign the employee",
         });
       }
       if (!isValidObjectId(departmentId)) {
         return res.status(400).json({
           success: false,
-          message: 'Invalid departmentId format',
+          message: "Invalid departmentId format",
         });
       }
       targetDeptId = departmentId;
@@ -90,7 +108,8 @@ export const createEmployee = async (req, res, next) => {
       if (!targetDeptId) {
         return res.status(403).json({
           success: false,
-          message: 'You are not assigned to any department and cannot create employees',
+          message:
+            "You are not assigned to any department and cannot create employees",
         });
       }
     }
@@ -99,16 +118,20 @@ export const createEmployee = async (req, res, next) => {
     if (!dept) {
       return res.status(404).json({
         success: false,
-        message: 'Department not found',
+        message: "Department not found",
       });
     }
 
     // Ministry Admin can only create employees for departments within their ministry
-    if (req.user.role === 'ministry_admin') {
-      if (!req.user.ministryId || dept.ministryId?.toString() !== req.user.ministryId.toString()) {
+    if (req.user.role === "ministry_admin") {
+      if (
+        !req.user.ministryId ||
+        dept.ministryId?.toString() !== req.user.ministryId.toString()
+      ) {
         return res.status(403).json({
           success: false,
-          message: 'Forbidden: You can only create employees for departments within your ministry',
+          message:
+            "Forbidden: You can only create employees for departments within your ministry",
         });
       }
     }
@@ -119,7 +142,7 @@ export const createEmployee = async (req, res, next) => {
     if (existing) {
       return res.status(409).json({
         success: false,
-        message: 'A user with this email already exists',
+        message: "A user with this email already exists",
       });
     }
 
@@ -128,26 +151,35 @@ export const createEmployee = async (req, res, next) => {
       if (existingPhone) {
         return res.status(409).json({
           success: false,
-          message: 'A user with this phone number already exists',
+          message: "A user with this phone number already exists",
         });
       }
     }
 
     // Auto-generate employeeId if not provided (e.g. "MOR/ENG/045")
-    let finalEmployeeId = (employeeId || '').trim().toUpperCase();
+    let finalEmployeeId = (employeeId || "").trim().toUpperCase();
     if (!finalEmployeeId) {
       finalEmployeeId = await generateNextEmployeeId(dept._id, dept.code);
+    }
+
+    const resolvedProfileImage = resolveProfileImageValue(profileImage);
+    if (resolvedProfileImage.errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: resolvedProfileImage.errorMessage,
+      });
     }
 
     const employeeData = {
       name: name.trim(),
       email: normalizedEmail,
       password,
-      role: 'employee',
+      role: "employee",
       departmentId: targetDeptId,
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
-      designation: designation || 'Staff Employee',
+      designation: designation || "Staff Employee",
+      profileImage: resolvedProfileImage.value || "",
       isAuthorizedOfficer: Boolean(isAuthorizedOfficer),
     };
 
@@ -169,7 +201,10 @@ export const createEmployee = async (req, res, next) => {
         departmentName: dept.name,
       });
     } catch (mailError) {
-      console.error('Failed to send welcome email to employee:', mailError.message);
+      console.error(
+        "Failed to send welcome email to employee:",
+        mailError.message,
+      );
     }
 
     res.status(201).json({
@@ -184,24 +219,41 @@ export const createEmployee = async (req, res, next) => {
 
 export const listEmployees = async (req, res, next) => {
   try {
-    const filter = { role: 'employee' };
+    const filter = { role: "employee" };
 
     // If department admin, scope search strictly to their department
-    if (req.user.role === 'department_admin') {
+    if (req.user.role === "department_admin") {
       filter.departmentId = isValidObjectId(req.user.departmentId)
         ? new mongoose.Types.ObjectId(req.user.departmentId)
         : req.user.departmentId;
-    } else if (req.user.role === 'ministry_admin' && req.user.ministryId) {
-      const ministryDeptIds = await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
+    } else if (req.user.role === "ministry_admin" && req.user.ministryId) {
+      const ministryDeptIds = await Department.find({
+        ministryId: req.user.ministryId,
+      }).distinct("_id");
       if (req.query.departmentId) {
-        if (!ministryDeptIds.some((id) => id.toString() === req.query.departmentId.toString())) {
-          return res.status(200).json(formatPaginatedResponse({ total: 0, page: 1, pageSize: 20, data: [] }));
+        if (
+          !ministryDeptIds.some(
+            (id) => id.toString() === req.query.departmentId.toString(),
+          )
+        ) {
+          return res
+            .status(200)
+            .json(
+              formatPaginatedResponse({
+                total: 0,
+                page: 1,
+                pageSize: 20,
+                data: [],
+              }),
+            );
         }
         filter.departmentId = isValidObjectId(req.query.departmentId)
           ? new mongoose.Types.ObjectId(req.query.departmentId)
           : req.query.departmentId;
       } else {
-        filter.departmentId = { $in: ministryDeptIds.map((id) => new mongoose.Types.ObjectId(id)) };
+        filter.departmentId = {
+          $in: ministryDeptIds.map((id) => new mongoose.Types.ObjectId(id)),
+        };
       }
     } else if (req.query.departmentId) {
       // Super admin can filter by department if provided in query
@@ -217,25 +269,30 @@ export const listEmployees = async (req, res, next) => {
       { $match: filter },
       {
         $facet: {
-          totalCount: [{ $count: 'total' }],
+          totalCount: [{ $count: "total" }],
           paginatedData: [
             { $sort: { createdAt: -1 } },
             { $skip: skip },
             { $limit: pageSize },
             {
               $lookup: {
-                from: 'departments',
-                localField: 'departmentId',
-                foreignField: '_id',
-                as: 'departmentId',
+                from: "departments",
+                localField: "departmentId",
+                foreignField: "_id",
+                as: "departmentId",
                 pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
               },
             },
-            { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
+            {
+              $unwind: {
+                path: "$departmentId",
+                preserveNullAndEmptyArrays: true,
+              },
+            },
             {
               $addFields: {
-                joinedDate: '$createdAt',
-                lastActiveTime: '$lastActiveAt',
+                joinedDate: "$createdAt",
+                lastActiveTime: "$lastActiveAt",
               },
             },
             {
@@ -261,7 +318,7 @@ export const listEmployees = async (req, res, next) => {
         page,
         pageSize,
         data: employees,
-      })
+      }),
     );
   } catch (error) {
     next(error);

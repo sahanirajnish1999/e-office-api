@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   getProfile,
+  updateProfile,
   listUsers,
   getUserCounts,
   updateLastActiveTime,
@@ -33,6 +34,7 @@ router.post('/department/:userId/permissions', authorizeRoles('department_admin'
 
 // Profile and user queries
 router.get('/profile', checkPermission('canViewProfile'), getProfile);
+router.patch('/profile', updateProfile);
 router.get('/dashboard-summary', getUserDashboardSummary);
 router.get('/target-user-options', getTargetUserOptions);
 router.post('/last-active', updateLastActiveTime);

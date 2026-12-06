@@ -6524,3 +6524,163 @@ describe('Target User Options (File Forward & Receipt To/CC)', () => {
     ReceiptMovement.findOne = origMovFindOne;
   });
 });
+
+describe('User Profile Image Field & Update Profile', () => {
+  it('defines profileImage on User schema with empty string default and supports create/update', async () => {
+    const { updateProfile } = await import('../src/controllers/user.controller.js');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+
+    assert.ok(Object.keys(User.schema.paths).includes('profileImage'));
+    assert.strictEqual(User.schema.path('profileImage').options.default, '');
+
+    const userDoc = new User({
+      name: 'Profile Tester',
+      email: 'profile.tester@example.com',
+      password: 'Password123!',
+    });
+    assert.strictEqual(userDoc.profileImage, '');
+
+    let statusCode = 0;
+    let responseData = null;
+    const mockRes = {
+      status(c) {
+        statusCode = c;
+        return this;
+      },
+      json(d) {
+        responseData = d;
+        return this;
+      },
+    };
+
+    const origFindByIdAndUpdate = User.findByIdAndUpdate;
+    const origFindOne = User.findOne;
+    const origDeptFindById = Department.findById;
+    const origUserCreate = User.create;
+    const origUserAggregate = User.aggregate;
+
+    const userId = new mongoose.Types.ObjectId();
+    const deptId = new mongoose.Types.ObjectId();
+    let capturedUpdate = null;
+
+    try {
+      // 1. Empty update body returns 400
+      await updateProfile({ user: { id: userId.toString() }, body: {} }, mockRes, () => {});
+      assert.strictEqual(statusCode, 400);
+
+      // 2. JSON profileImage URL update succeeds
+      User.findByIdAndUpdate = (id, update) => {
+        capturedUpdate = update;
+        return {
+          populate: () => ({
+            populate: async () => ({
+              _id: id,
+              name: 'Profile Tester',
+              profileImage: update.$set.profileImage,
+            }),
+          }),
+        };
+      };
+
+      await updateProfile(
+        {
+          user: { id: userId.toString() },
+          body: { profileImage: '  https://example.com/avatar.png  ' },
+        },
+        mockRes,
+        () => {}
+      );
+      assert.strictEqual(statusCode, 200);
+      assert.strictEqual(capturedUpdate.$set.profileImage, 'https://example.com/avatar.png');
+      assert.strictEqual(responseData.data.profileImage, 'https://example.com/avatar.png');
+
+      // 3. createEmployee saves profileImage from body
+      const createdDocs = [];
+      Department.findById = async () => ({ _id: deptId, name: 'Engineering', code: 'ENG' });
+      User.findOne = async () => null;
+      User.aggregate = async () => [];
+      User.create = async (doc) => {
+        createdDocs.push(doc);
+        return { _id: new mongoose.Types.ObjectId(), ...doc };
+      };
+
+      await createEmployee(
+        {
+          user: { role: 'super_admin' },
+          body: {
+            name: 'Employee Avatar',
+            email: 'emp.avatar@example.com',
+            password: 'Password123!',
+            departmentId: deptId.toString(),
+            profileImage: 'https://example.com/emp.jpg',
+          },
+        },
+        mockRes,
+        () => {}
+      );
+      assert.strictEqual(statusCode, 201);
+      assert.strictEqual(createdDocs[0].profileImage, 'https://example.com/emp.jpg');
+
+      // 5. Base64 image upload via updateProfile saves file, rejects invalid base64, and deletes previous image
+      const { saveBase64Image, deleteImage } = await import('../src/utils/file.util.js');
+      const samplePngBase64 =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+      await updateProfile(
+        {
+          user: { id: userId.toString(), profileImage: '' },
+          body: { profileImage: samplePngBase64 },
+        },
+        mockRes,
+        () => {}
+      );
+      assert.strictEqual(statusCode, 200);
+      assert.ok(responseData.data.profileImage.startsWith('/uploads/profiles/'));
+      assert.ok(responseData.data.profileImage.endsWith('.png'));
+
+      const firstSavedUrl = responseData.data.profileImage;
+      const firstDiskPath = path.join(process.cwd(), firstSavedUrl.slice(1));
+      assert.ok(fs.existsSync(firstDiskPath));
+
+      // Replace previous base64 image with a new one and verify old image is deleted
+      await updateProfile(
+        {
+          user: { id: userId.toString(), profileImage: firstSavedUrl },
+          body: { profileImage: samplePngBase64 },
+        },
+        mockRes,
+        () => {}
+      );
+      assert.strictEqual(statusCode, 200);
+      assert.strictEqual(fs.existsSync(firstDiskPath), false);
+      deleteImage(responseData.data.profileImage);
+
+      // Invalid base64 format returns 400
+      await updateProfile(
+        {
+          user: { id: userId.toString() },
+          body: { profileImage: 'data:invalid-base64' },
+        },
+        mockRes,
+        () => {}
+      );
+      assert.strictEqual(statusCode, 400);
+      assert.ok(responseData.message.includes('Invalid base64 string format'));
+
+      // Direct saveBase64Image with custom filename + deleteImage cleanup
+      const customUrl = saveBase64Image(samplePngBase64, 'misc', 'avatar-test.png');
+      const customDiskPath = path.join(process.cwd(), customUrl.slice(1));
+      assert.ok(customUrl.startsWith('/uploads/misc/avatar-test-'));
+      assert.ok(fs.existsSync(customDiskPath));
+      deleteImage(customUrl);
+      assert.strictEqual(fs.existsSync(customDiskPath), false);
+    } finally {
+      User.findByIdAndUpdate = origFindByIdAndUpdate;
+      User.findOne = origFindOne;
+      Department.findById = origDeptFindById;
+      User.create = origUserCreate;
+      User.aggregate = origUserAggregate;
+    }
+  });
+});

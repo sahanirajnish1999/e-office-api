@@ -6,7 +6,12 @@ import { Document } from '../models/document.model.js';
 import { Notification } from '../models/notification.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { sendAccountCreatedEmail } from '../utils/mail.util.js';
-import { generateNextEmployeeId, validatePermissionsInput } from '../utils/user.util.js';
+import {
+  generateNextEmployeeId,
+  validatePermissionsInput,
+  resolveProfileImageValue,
+} from '../utils/user.util.js';
+import { deleteImage } from '../utils/file.util.js';
 import { buildDocumentScopePipelineStages } from '../utils/document.util.js';
 import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
 
@@ -23,6 +28,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       ministryId,
       phone,
       designation,
+      profileImage,
       isAuthorizedOfficer,
       permissions,
     } = req.body;
@@ -95,6 +101,14 @@ export const createMinistryAdmin = async (req, res, next) => {
       }
     }
 
+    const resolvedProfileImage = resolveProfileImageValue(profileImage);
+    if (resolvedProfileImage.errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: resolvedProfileImage.errorMessage,
+      });
+    }
+
     const adminData = {
       name: name.trim(),
       email: normalizedEmail,
@@ -104,6 +118,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       departmentId: null,
       phone: normalizedPhone,
       designation: designation || 'Ministry Administrator',
+      profileImage: resolvedProfileImage.value || '',
       isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
     };
 
@@ -149,6 +164,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
       employeeId,
       phone,
       designation,
+      profileImage,
       isAuthorizedOfficer,
       permissions,
     } = req.body;
@@ -237,6 +253,14 @@ export const createDepartmentAdmin = async (req, res, next) => {
       finalEmployeeId = await generateNextEmployeeId(department._id, department.code);
     }
 
+    const resolvedProfileImage = resolveProfileImageValue(profileImage);
+    if (resolvedProfileImage.errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: resolvedProfileImage.errorMessage,
+      });
+    }
+
     const adminData = {
       name: name.trim(),
       email: normalizedEmail,
@@ -246,6 +270,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
       designation: designation || 'Department Administrator',
+      profileImage: resolvedProfileImage.value || '',
       isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
     };
 
@@ -295,6 +320,105 @@ export const getProfile = async (req, res, next) => {
     res.status(200).json({
       success: true,
       data: user,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Update current logged-in user's profile (including profileImage upload or URL)
+ * Route: PATCH /api/users/profile
+ */
+export const updateProfile = async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.user?._id;
+    const { name, phone, designation, profileImage } = req.body || {};
+
+    const updates = {};
+
+    if (name !== undefined) {
+      const trimmedName = String(name).trim();
+      if (trimmedName.length < 2 || trimmedName.length > 50) {
+        return res.status(400).json({
+          success: false,
+          message: 'Name must be between 2 and 50 characters',
+        });
+      }
+      updates.name = trimmedName;
+    }
+
+    if (phone !== undefined) {
+      const normalizedPhone = normalizePhone(phone);
+      if (normalizedPhone && !isValidPhone(normalizedPhone)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+        });
+      }
+      if (normalizedPhone) {
+        const existingPhone = await User.findOne({ phone: normalizedPhone, _id: { $ne: userId } });
+        if (existingPhone) {
+          return res.status(409).json({
+            success: false,
+            message: 'A user with this phone number already exists',
+          });
+        }
+      }
+      updates.phone = normalizedPhone;
+    }
+
+    if (designation !== undefined) {
+      updates.designation = String(designation || '').trim();
+    }
+
+    if (profileImage !== undefined) {
+      const resolvedProfileImage = resolveProfileImageValue(profileImage);
+      if (resolvedProfileImage.errorMessage) {
+        return res.status(400).json({
+          success: false,
+          message: resolvedProfileImage.errorMessage,
+        });
+      }
+      updates.profileImage = resolvedProfileImage.value;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No valid profile fields provided to update',
+      });
+    }
+
+    const previousProfileImage = req.user?.profileImage;
+
+    const updatedUser = await User.findByIdAndUpdate(
+      userId,
+      { $set: updates },
+      { new: true, runValidators: true }
+    )
+      .populate('departmentId', 'name code description')
+      .populate('ministryId', 'name code description');
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found',
+      });
+    }
+
+    if (
+      updates.profileImage !== undefined &&
+      previousProfileImage &&
+      previousProfileImage !== updates.profileImage
+    ) {
+      deleteImage(previousProfileImage);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully',
+      data: updatedUser,
     });
   } catch (error) {
     next(error);

@@ -2,12 +2,12 @@ import { User } from '../models/user.model.js';
 import { generateToken } from '../utils/token.util.js';
 import { hashToken } from '../utils/crypto.util.js';
 import { sendPasswordResetEmail, sendAccountCreatedEmail } from '../utils/mail.util.js';
-import { generateNextEmployeeId } from '../utils/user.util.js';
+import { generateNextEmployeeId, resolveProfileImageValue } from '../utils/user.util.js';
 import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone } from '../utils/validator.util.js';
 
 export const register = async (req, res, next) => {
   try {
-    const { name, email, password, phone } = req.body;
+    const { name, email, password, phone, profileImage } = req.body;
 
     if (!name || !email || !password) {
       return res.status(400).json({
@@ -76,6 +76,14 @@ export const register = async (req, res, next) => {
       finalEmployeeId = await generateNextEmployeeId(null, 'HQ');
     }
 
+    const resolvedProfileImage = resolveProfileImageValue(profileImage);
+    if (resolvedProfileImage.errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: resolvedProfileImage.errorMessage,
+      });
+    }
+
     const user = await User.create({
       name: name.trim(),
       email: normalizedEmail,
@@ -83,6 +91,7 @@ export const register = async (req, res, next) => {
       role: assignedRole,
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
+      profileImage: resolvedProfileImage.value || '',
     });
 
     // Send account creation email with login credentials

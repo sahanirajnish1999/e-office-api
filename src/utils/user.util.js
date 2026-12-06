@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { User } from '../models/user.model.js';
 import { appConfig } from '../config/app.config.js';
+import { saveBase64Image } from './file.util.js';
 
 /**
  * Generate sequential user/employee ID using pure MongoDB aggregation (Zero JS Loops)
@@ -125,8 +126,31 @@ export const validatePermissionsInput = (permissions, { required = false } = {})
   };
 };
 
+/**
+ * Resolve a profileImage body value: saves base64 data URIs to disk and returns
+ * their URL path, passes through normal URL/path strings, or returns an error.
+ */
+export const resolveProfileImageValue = (rawProfileImage, folderName = 'profiles') => {
+  if (rawProfileImage === undefined || rawProfileImage === null) {
+    return { value: undefined };
+  }
+  const trimmed = typeof rawProfileImage === 'string' ? rawProfileImage.trim() : '';
+  if (!trimmed) {
+    return { value: '' };
+  }
+  if (/^data:/i.test(trimmed)) {
+    try {
+      return { value: saveBase64Image(trimmed, folderName) };
+    } catch (error) {
+      return { errorMessage: error.message };
+    }
+  }
+  return { value: trimmed };
+};
+
 export default {
   generateNextEmployeeId,
   VALID_PERMISSIONS,
   validatePermissionsInput,
+  resolveProfileImageValue,
 };

@@ -7,7 +7,9 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "NODE_ENV=test node --test"
+    "test": "NODE_ENV=test node --test",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix"
   },
   "keywords": [],
   "author": "",
@@ -24,6 +26,7 @@
     "nodemailer": "^6.10.0"
   },
   "devDependencies": {
+    "eslint": "^10.16.0",
     "nodemon": "^3.1.9"
   }
 }
