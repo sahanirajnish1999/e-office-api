@@ -4,10 +4,10 @@ import { appConfig } from '../config/app.config.js';
 
 /**
  * Generate sequential user/employee ID using pure MongoDB aggregation (Zero JS Loops)
- * Format: "PREFIX/CODE/001" (e.g., "MOR/HQ/001" for Super Admin, "MOR/ENG/001" for Dept Admin/Employee)
+ * Format: "MINISTRY_CODE/CODE/001" (e.g., "MORTH/HQ/001" for Ministry Admin, "MORTH/ENG/001" for Dept Admin/Employee)
  */
-export const generateNextEmployeeId = async (departmentId = null, departmentCode = 'HQ') => {
-  const prefix = (appConfig.employeeIdPrefix || process.env.EMPLOYEE_ID_PREFIX || 'MOR').trim().toUpperCase();
+export const generateNextEmployeeId = async (departmentId = null, departmentCode = 'HQ', ministryCode = null) => {
+  const prefix = (ministryCode || appConfig.employeeIdPrefix || process.env.EMPLOYEE_ID_PREFIX || 'MOR').trim().toUpperCase();
   const code = (departmentCode || 'HQ').trim().toUpperCase();
 
   const matchFilter = {
@@ -40,9 +40,15 @@ export const generateNextEmployeeId = async (departmentId = null, departmentCode
     },
   ]);
 
-  const nextSeq = (result?.maxSeq || 0) + 1;
-  const paddedNumber = String(nextSeq).padStart(3, '0');
-  return `${prefix}/${code}/${paddedNumber}`;
+  let nextSeq = (result?.maxSeq || 0) + 1;
+  let candidate = `${prefix}/${code}/${String(nextSeq).padStart(3, '0')}`;
+
+  while (await User.exists({ employeeId: candidate })) {
+    nextSeq += 1;
+    candidate = `${prefix}/${code}/${String(nextSeq).padStart(3, '0')}`;
+  }
+
+  return candidate;
 };
 
 /**

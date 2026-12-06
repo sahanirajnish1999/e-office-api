@@ -21,6 +21,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       email,
       password,
       ministryId,
+      employeeId,
       phone,
       designation,
       isAuthorizedOfficer,
@@ -95,6 +96,20 @@ export const createMinistryAdmin = async (req, res, next) => {
       }
     }
 
+    // Auto-generate employeeId if not provided (e.g. "MORTH/HQ/001")
+    let finalEmployeeId = (employeeId || '').trim().toUpperCase();
+    if (finalEmployeeId) {
+      const existingEmployeeId = await User.exists({ employeeId: finalEmployeeId });
+      if (existingEmployeeId) {
+        return res.status(409).json({
+          success: false,
+          message: 'A user with this employeeId already exists',
+        });
+      }
+    } else {
+      finalEmployeeId = await generateNextEmployeeId(null, 'HQ', ministry.code);
+    }
+
     const adminData = {
       name: name.trim(),
       email: normalizedEmail,
@@ -102,6 +117,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       role: 'ministry_admin',
       ministryId,
       departmentId: null,
+      employeeId: finalEmployeeId,
       phone: normalizedPhone,
       designation: designation || 'Ministry Administrator',
       isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
@@ -194,7 +210,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
     const normalizedEmail = normalizeEmail(email);
 
     // Verify department exists
-    const department = await Department.findById(departmentId);
+    const department = await Department.findById(departmentId).populate('ministryId', 'code name');
     if (!department) {
       return res.status(404).json({
         success: false,
@@ -203,8 +219,9 @@ export const createDepartmentAdmin = async (req, res, next) => {
     }
 
     // Ministry Admin can only create Department Admins for departments within their ministry
+    const deptMinistryId = department.ministryId?._id?.toString() || department.ministryId?.toString();
     if (req.user?.role === 'ministry_admin') {
-      if (!req.user.ministryId || department.ministryId?.toString() !== req.user.ministryId.toString()) {
+      if (!req.user.ministryId || deptMinistryId !== req.user.ministryId.toString()) {
         return res.status(403).json({
           success: false,
           message: 'Forbidden: You can only create Department Admins for departments within your ministry',
@@ -231,10 +248,18 @@ export const createDepartmentAdmin = async (req, res, next) => {
       }
     }
 
-    // Auto-generate employeeId if not provided (e.g. "MOR/ENG/001")
+    // Auto-generate employeeId if not provided (e.g. "MORTH/ENG/001")
     let finalEmployeeId = (employeeId || '').trim().toUpperCase();
-    if (!finalEmployeeId) {
-      finalEmployeeId = await generateNextEmployeeId(department._id, department.code);
+    if (finalEmployeeId) {
+      const existingEmployeeId = await User.exists({ employeeId: finalEmployeeId });
+      if (existingEmployeeId) {
+        return res.status(409).json({
+          success: false,
+          message: 'A user with this employeeId already exists',
+        });
+      }
+    } else {
+      finalEmployeeId = await generateNextEmployeeId(department._id, department.code, department.ministryId?.code);
     }
 
     const adminData = {
