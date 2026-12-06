@@ -126,10 +126,12 @@ export const createEmployee = async (req, res, next) => {
     }
 
     // Ministry Admin can only create employees for departments within their ministry
+    const deptMinistryId =
+      dept.ministryId?._id?.toString() || dept.ministryId?.toString();
     if (req.user.role === "ministry_admin") {
       if (
         !req.user.ministryId ||
-        dept.ministryId?.toString() !== req.user.ministryId.toString()
+        deptMinistryId !== req.user.ministryId.toString()
       ) {
         return res.status(403).json({
           success: false,
@@ -159,10 +161,24 @@ export const createEmployee = async (req, res, next) => {
       }
     }
 
-    // Auto-generate employeeId if not provided (e.g. "MOR/ENG/045")
+    // Auto-generate employeeId if not provided (e.g. "MORTH/ENG/045")
     let finalEmployeeId = (employeeId || "").trim().toUpperCase();
-    if (!finalEmployeeId) {
-      finalEmployeeId = await generateNextEmployeeId(dept._id, dept.code);
+    if (finalEmployeeId) {
+      const existingEmployeeId = await User.exists({
+        employeeId: finalEmployeeId,
+      });
+      if (existingEmployeeId) {
+        return res.status(409).json({
+          success: false,
+          message: "A user with this employeeId already exists",
+        });
+      }
+    } else {
+      finalEmployeeId = await generateNextEmployeeId(
+        dept._id,
+        dept.code,
+        dept.ministryId?.code,
+      );
     }
 
     const resolvedProfileImage = resolveProfileImageValue(profileImage);

@@ -113,6 +113,30 @@ export const createMinistryAdmin = async (req, res, next) => {
       }
     }
 
+    // Auto-generate employeeId if not provided (e.g. "MORTH/HQ/001")
+    let finalEmployeeId = (employeeId || "").trim().toUpperCase();
+    if (finalEmployeeId) {
+      const existingEmployeeId = await User.exists({
+        employeeId: finalEmployeeId,
+      });
+      if (existingEmployeeId) {
+        return res.status(409).json({
+          success: false,
+          message: "A user with this employeeId already exists",
+        });
+      }
+    } else {
+      finalEmployeeId = await generateNextEmployeeId(null, "HQ", ministry.code);
+    }
+
+    const resolvedProfileImage = resolveProfileImageValue(profileImage);
+    if (resolvedProfileImage.errorMessage) {
+      return res.status(400).json({
+        success: false,
+        message: resolvedProfileImage.errorMessage,
+      });
+    }
+
     const adminData = {
       name: name.trim(),
       email: normalizedEmail,
@@ -291,6 +315,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
       );
     }
 
+    // Auto-generate employeeId if not provided (e.g. "MORTH/HQ/001")
     const resolvedProfileImage = resolveProfileImageValue(profileImage);
     if (resolvedProfileImage.errorMessage) {
       return res.status(400).json({
