@@ -29,6 +29,14 @@ export const errorHandler = (err, req, res, next) => {
     });
   }
 
+    // Handle Mongoose connection errors
+  if (err?.name === 'MongooseError') {
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to connect to the database. Please try again later.',
+    });
+  }
+
   const statusCode = err.status || err.statusCode || 500;
   res.status(statusCode).json({
     success: false,
