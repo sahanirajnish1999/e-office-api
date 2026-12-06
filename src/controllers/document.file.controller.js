@@ -65,7 +65,7 @@ export const uploadDocumentFile = async (req, res, next) => {
       { $match: { documentId: document._id } },
       { $group: { _id: null, totalPages: { $sum: '$pageNumber' } } },
     ]);
-    const totalDocPages = pageAgg?.totalPages || file.pageNumber || 0;
+    const totalDocPages = pageAgg?.totalPages || newFile.pageNumber || 0;
     await Document.findByIdAndUpdate(document._id, { pageNumber: totalDocPages });
 
     await recordDocumentLog({

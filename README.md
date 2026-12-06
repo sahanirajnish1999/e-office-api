@@ -46,8 +46,6 @@ Following the **dot-separated lowercase naming convention**:
 ├── package-lock.json
 ├── postman_collection.json                    # Ready-to-import Postman v2.1 collection
 ├── README.md
-├── test/
-│   └── index.test.js                          # Node native test suite (`node --test`)
 ├── uploads/
 │   └── uploaded-files/                        # Document-scoped uploads (<documentId>/files|logo|replica/)
 └── src/
@@ -245,4 +243,3 @@ GET /api/documents?page=1&pageSize=10
 
 - **`npm run dev`**: Starts development server with `nodemon`.
 - **`npm start`**: Starts production server (`node src/server.js`).
-- **`npm test`**: Runs unit tests (`NODE_ENV=test node --test`).

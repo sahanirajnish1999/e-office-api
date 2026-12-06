@@ -1110,7 +1110,7 @@ export const createFileFromReceipt = async (req, res, next) => {
 
     const receiptContact = await DocumentContact.findOne({ receiptId: receipt._id }).lean();
     if (receiptContact) {
-      const { _id, receiptId: _rid, createdAt, updatedAt, ...contactFields } = receiptContact;
+      const { _id, receiptId: _rid, createdAt: _createdAt, updatedAt: _updatedAt, ...contactFields } = receiptContact;
       await DocumentContact.create({ documentId: doc._id, ...contactFields }).catch(() => null);
     }
 

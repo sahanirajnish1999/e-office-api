@@ -15,7 +15,7 @@ export const authenticateToken = async (req, res, next) => {
   let decoded;
   try {
     decoded = verifyToken(token);
-  } catch (err) {
+  } catch (_err) {
     return res.status(403).json({
       success: false,
       message: 'Invalid or expired token',
