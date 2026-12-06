@@ -603,11 +603,26 @@ const getAdminScopedReceipts = async (req, res) => {
     });
   }
 
-  const { ministryId, departmentId } = req.query;
+  const { ministryId, departmentId, scope } = req.query;
   const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
   const userObjId = toObjId(req.user.id || req.user._id);
   const filter = {};
   const postStages = [];
+
+  const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
+  if (cleanScope && !['inbox', 'created', 'sent'].includes(cleanScope)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent'",
+    });
+  }
+  if (cleanScope === 'inbox') {
+    filter.status = 'inbox'
+  } else if (cleanScope === 'sent') {
+    filter.status = 'sent';
+  } else if (cleanScope === 'created') {
+    filter.status = 'created';
+  }
 
   // 2. Apply role-based organizational boundaries
   if (role === 'super_admin') {
