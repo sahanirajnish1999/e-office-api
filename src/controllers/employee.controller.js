@@ -114,7 +114,10 @@ export const createEmployee = async (req, res, next) => {
       }
     }
 
-    const dept = await Department.findById(targetDeptId);
+    const dept = await Department.findById(targetDeptId).populate(
+      "ministryId",
+      "code name",
+    );
     if (!dept) {
       return res.status(404).json({
         success: false,
@@ -236,16 +239,14 @@ export const listEmployees = async (req, res, next) => {
             (id) => id.toString() === req.query.departmentId.toString(),
           )
         ) {
-          return res
-            .status(200)
-            .json(
-              formatPaginatedResponse({
-                total: 0,
-                page: 1,
-                pageSize: 20,
-                data: [],
-              }),
-            );
+          return res.status(200).json(
+            formatPaginatedResponse({
+              total: 0,
+              page: 1,
+              pageSize: 20,
+              data: [],
+            }),
+          );
         }
         filter.departmentId = isValidObjectId(req.query.departmentId)
           ? new mongoose.Types.ObjectId(req.query.departmentId)

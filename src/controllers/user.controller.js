@@ -1,19 +1,28 @@
-import mongoose from 'mongoose';
-import { User } from '../models/user.model.js';
-import { Department } from '../models/department.model.js';
-import { Ministry } from '../models/ministry.model.js';
-import { Document } from '../models/document.model.js';
-import { Notification } from '../models/notification.model.js';
-import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
-import { sendAccountCreatedEmail } from '../utils/mail.util.js';
+import mongoose from "mongoose";
+import { User } from "../models/user.model.js";
+import { Department } from "../models/department.model.js";
+import { Ministry } from "../models/ministry.model.js";
+import { Document } from "../models/document.model.js";
+import { Notification } from "../models/notification.model.js";
+import {
+  getPaginationParams,
+  formatPaginatedResponse,
+} from "../utils/pagination.util.js";
+import { sendAccountCreatedEmail } from "../utils/mail.util.js";
 import {
   generateNextEmployeeId,
   validatePermissionsInput,
   resolveProfileImageValue,
-} from '../utils/user.util.js';
-import { deleteImage } from '../utils/file.util.js';
-import { buildDocumentScopePipelineStages } from '../utils/document.util.js';
-import { isValidEmail, normalizeEmail, isValidPhone, normalizePhone, isValidObjectId } from '../utils/validator.util.js';
+} from "../utils/user.util.js";
+import { deleteImage } from "../utils/file.util.js";
+import { buildDocumentScopePipelineStages } from "../utils/document.util.js";
+import {
+  isValidEmail,
+  normalizeEmail,
+  isValidPhone,
+  normalizePhone,
+  isValidObjectId,
+} from "../utils/validator.util.js";
 
 /**
  * Create Ministry Admin (Super Admin only)
@@ -26,6 +35,7 @@ export const createMinistryAdmin = async (req, res, next) => {
       email,
       password,
       ministryId,
+      employeeId,
       phone,
       designation,
       profileImage,
@@ -36,7 +46,7 @@ export const createMinistryAdmin = async (req, res, next) => {
     if (!name || !email || !password || !ministryId) {
       return res.status(400).json({
         success: false,
-        message: 'Name, email, password, and ministryId are required',
+        message: "Name, email, password, and ministryId are required",
       });
     }
 
@@ -52,14 +62,15 @@ export const createMinistryAdmin = async (req, res, next) => {
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email address (e.g. admin@example.com)',
+        message:
+          "Please provide a valid email address (e.g. admin@example.com)",
       });
     }
 
     if (!isValidObjectId(ministryId)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid ministryId format',
+        message: "Invalid ministryId format",
       });
     }
 
@@ -67,7 +78,8 @@ export const createMinistryAdmin = async (req, res, next) => {
     if (normalizedPhone && !isValidPhone(normalizedPhone)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+        message:
+          "Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)",
       });
     }
 
@@ -78,7 +90,7 @@ export const createMinistryAdmin = async (req, res, next) => {
     if (!ministry) {
       return res.status(404).json({
         success: false,
-        message: 'Ministry not found',
+        message: "Ministry not found",
       });
     }
 
@@ -87,7 +99,7 @@ export const createMinistryAdmin = async (req, res, next) => {
     if (existing) {
       return res.status(409).json({
         success: false,
-        message: 'A user with this email already exists',
+        message: "A user with this email already exists",
       });
     }
 
@@ -96,30 +108,24 @@ export const createMinistryAdmin = async (req, res, next) => {
       if (existingPhone) {
         return res.status(409).json({
           success: false,
-          message: 'A user with this phone number already exists',
+          message: "A user with this phone number already exists",
         });
       }
-    }
-
-    const resolvedProfileImage = resolveProfileImageValue(profileImage);
-    if (resolvedProfileImage.errorMessage) {
-      return res.status(400).json({
-        success: false,
-        message: resolvedProfileImage.errorMessage,
-      });
     }
 
     const adminData = {
       name: name.trim(),
       email: normalizedEmail,
       password,
-      role: 'ministry_admin',
+      role: "ministry_admin",
       ministryId,
       departmentId: null,
+      employeeId: finalEmployeeId,
       phone: normalizedPhone,
-      designation: designation || 'Ministry Administrator',
-      profileImage: resolvedProfileImage.value || '',
-      isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
+      designation: designation || "Ministry Administrator",
+      profileImage: resolvedProfileImage.value || "",
+      isAuthorizedOfficer:
+        isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
     };
 
     if (permCheck.provided) {
@@ -133,16 +139,22 @@ export const createMinistryAdmin = async (req, res, next) => {
         email: admin.email,
         name: admin.name,
         userId: admin._id,
-        employeeId: admin.employeeId || '',
+        employeeId: admin.employeeId || "",
         password,
         role: admin.role,
         departmentName: ministry.name,
       });
     } catch (mailError) {
-      console.error('Failed to send welcome email to ministry admin:', mailError.message);
+      console.error(
+        "Failed to send welcome email to ministry admin:",
+        mailError.message,
+      );
     }
 
-    const populated = await User.findById(admin._id).populate('ministryId', 'name code description');
+    const populated = await User.findById(admin._id).populate(
+      "ministryId",
+      "name code description",
+    );
 
     res.status(201).json({
       success: true,
@@ -172,7 +184,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
     if (!name || !email || !password || !departmentId) {
       return res.status(400).json({
         success: false,
-        message: 'Name, email, password, and departmentId are required',
+        message: "Name, email, password, and departmentId are required",
       });
     }
 
@@ -188,14 +200,15 @@ export const createDepartmentAdmin = async (req, res, next) => {
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid email address (e.g. admin@example.com)',
+        message:
+          "Please provide a valid email address (e.g. admin@example.com)",
       });
     }
 
     if (!isValidObjectId(departmentId)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid departmentId format',
+        message: "Invalid departmentId format",
       });
     }
 
@@ -203,27 +216,38 @@ export const createDepartmentAdmin = async (req, res, next) => {
     if (normalizedPhone && !isValidPhone(normalizedPhone)) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+        message:
+          "Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)",
       });
     }
 
     const normalizedEmail = normalizeEmail(email);
 
     // Verify department exists
-    const department = await Department.findById(departmentId);
+    const department = await Department.findById(departmentId).populate(
+      "ministryId",
+      "code name",
+    );
     if (!department) {
       return res.status(404).json({
         success: false,
-        message: 'Department not found',
+        message: "Department not found",
       });
     }
 
     // Ministry Admin can only create Department Admins for departments within their ministry
-    if (req.user?.role === 'ministry_admin') {
-      if (!req.user.ministryId || department.ministryId?.toString() !== req.user.ministryId.toString()) {
+    const deptMinistryId =
+      department.ministryId?._id?.toString() ||
+      department.ministryId?.toString();
+    if (req.user?.role === "ministry_admin") {
+      if (
+        !req.user.ministryId ||
+        deptMinistryId !== req.user.ministryId.toString()
+      ) {
         return res.status(403).json({
           success: false,
-          message: 'Forbidden: You can only create Department Admins for departments within your ministry',
+          message:
+            "Forbidden: You can only create Department Admins for departments within your ministry",
         });
       }
     }
@@ -233,7 +257,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
     if (existing) {
       return res.status(409).json({
         success: false,
-        message: 'A user with this email already exists',
+        message: "A user with this email already exists",
       });
     }
 
@@ -242,15 +266,29 @@ export const createDepartmentAdmin = async (req, res, next) => {
       if (existingPhone) {
         return res.status(409).json({
           success: false,
-          message: 'A user with this phone number already exists',
+          message: "A user with this phone number already exists",
         });
       }
     }
 
-    // Auto-generate employeeId if not provided (e.g. "MOR/ENG/001")
-    let finalEmployeeId = (employeeId || '').trim().toUpperCase();
-    if (!finalEmployeeId) {
-      finalEmployeeId = await generateNextEmployeeId(department._id, department.code);
+    // Auto-generate employeeId if not provided (e.g. "MORTH/ENG/001")
+    let finalEmployeeId = (employeeId || "").trim().toUpperCase();
+    if (finalEmployeeId) {
+      const existingEmployeeId = await User.exists({
+        employeeId: finalEmployeeId,
+      });
+      if (existingEmployeeId) {
+        return res.status(409).json({
+          success: false,
+          message: "A user with this employeeId already exists",
+        });
+      }
+    } else {
+      finalEmployeeId = await generateNextEmployeeId(
+        department._id,
+        department.code,
+        department.ministryId?.code,
+      );
     }
 
     const resolvedProfileImage = resolveProfileImageValue(profileImage);
@@ -265,13 +303,14 @@ export const createDepartmentAdmin = async (req, res, next) => {
       name: name.trim(),
       email: normalizedEmail,
       password,
-      role: 'department_admin',
+      role: "department_admin",
       departmentId,
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
-      designation: designation || 'Department Administrator',
-      profileImage: resolvedProfileImage.value || '',
-      isAuthorizedOfficer: isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
+      designation: designation || "Department Administrator",
+      profileImage: resolvedProfileImage.value || "",
+      isAuthorizedOfficer:
+        isAuthorizedOfficer !== undefined ? Boolean(isAuthorizedOfficer) : true,
     };
 
     if (permCheck.provided) {
@@ -292,7 +331,10 @@ export const createDepartmentAdmin = async (req, res, next) => {
         departmentName: department.name,
       });
     } catch (mailError) {
-      console.error('Failed to send welcome email to department admin:', mailError.message);
+      console.error(
+        "Failed to send welcome email to department admin:",
+        mailError.message,
+      );
     }
 
     res.status(201).json({
@@ -308,12 +350,12 @@ export const createDepartmentAdmin = async (req, res, next) => {
 export const getProfile = async (req, res, next) => {
   try {
     const user = await User.findById(req.user.id)
-      .populate('departmentId', 'name code description')
-      .populate('ministryId', 'name code description');
+      .populate("departmentId", "name code description")
+      .populate("ministryId", "name code description");
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -342,7 +384,7 @@ export const updateProfile = async (req, res, next) => {
       if (trimmedName.length < 2 || trimmedName.length > 50) {
         return res.status(400).json({
           success: false,
-          message: 'Name must be between 2 and 50 characters',
+          message: "Name must be between 2 and 50 characters",
         });
       }
       updates.name = trimmedName;
@@ -353,15 +395,19 @@ export const updateProfile = async (req, res, next) => {
       if (normalizedPhone && !isValidPhone(normalizedPhone)) {
         return res.status(400).json({
           success: false,
-          message: 'Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)',
+          message:
+            "Please provide a valid 10-digit mobile number or E.164 format (e.g. +919876543210)",
         });
       }
       if (normalizedPhone) {
-        const existingPhone = await User.findOne({ phone: normalizedPhone, _id: { $ne: userId } });
+        const existingPhone = await User.findOne({
+          phone: normalizedPhone,
+          _id: { $ne: userId },
+        });
         if (existingPhone) {
           return res.status(409).json({
             success: false,
-            message: 'A user with this phone number already exists',
+            message: "A user with this phone number already exists",
           });
         }
       }
@@ -369,7 +415,7 @@ export const updateProfile = async (req, res, next) => {
     }
 
     if (designation !== undefined) {
-      updates.designation = String(designation || '').trim();
+      updates.designation = String(designation || "").trim();
     }
 
     if (profileImage !== undefined) {
@@ -386,7 +432,7 @@ export const updateProfile = async (req, res, next) => {
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'No valid profile fields provided to update',
+        message: "No valid profile fields provided to update",
       });
     }
 
@@ -395,15 +441,15 @@ export const updateProfile = async (req, res, next) => {
     const updatedUser = await User.findByIdAndUpdate(
       userId,
       { $set: updates },
-      { new: true, runValidators: true }
+      { new: true, runValidators: true },
     )
-      .populate('departmentId', 'name code description')
-      .populate('ministryId', 'name code description');
+      .populate("departmentId", "name code description")
+      .populate("ministryId", "name code description");
 
     if (!updatedUser) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -417,7 +463,7 @@ export const updateProfile = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: 'Profile updated successfully',
+      message: "Profile updated successfully",
       data: updatedUser,
     });
   } catch (error) {
@@ -434,16 +480,18 @@ export const updateLastActiveTime = async (req, res, next) => {
     const user = await User.findByIdAndUpdate(
       req.user.id,
       { lastActiveAt: new Date() },
-      { new: true }
+      { new: true },
     );
 
     if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
     }
 
     res.status(200).json({
       success: true,
-      message: 'Last active time updated successfully',
+      message: "Last active time updated successfully",
       data: {
         userId: user._id,
         lastActiveAt: user.lastActiveAt,
@@ -469,22 +517,29 @@ export const superAdminUpdatePermissions = async (req, res, next) => {
 
     const user = await User.findById(userId);
     if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
     }
 
     // Ministry Admin can only update permissions of users within their ministry departments
-    if (req.user.role === 'ministry_admin') {
+    if (req.user.role === "ministry_admin") {
       if (!user.departmentId) {
         return res.status(403).json({
           success: false,
-          message: 'Forbidden: You can only update permissions for users within your ministry departments',
+          message:
+            "Forbidden: You can only update permissions for users within your ministry departments",
         });
       }
       const dept = await Department.findById(user.departmentId);
-      if (!dept || dept.ministryId?.toString() !== req.user.ministryId?.toString()) {
+      if (
+        !dept ||
+        dept.ministryId?.toString() !== req.user.ministryId?.toString()
+      ) {
         return res.status(403).json({
           success: false,
-          message: 'Forbidden: You can only update permissions for users within your ministry departments',
+          message:
+            "Forbidden: You can only update permissions for users within your ministry departments",
         });
       }
     }
@@ -498,14 +553,14 @@ export const superAdminUpdatePermissions = async (req, res, next) => {
     const updatedUser = await User.findByIdAndUpdate(
       userId,
       { $set: permissionUpdate },
-      { new: true, runValidators: true }
+      { new: true, runValidators: true },
     )
-      .populate('departmentId', 'name code')
-      .populate('ministryId', 'name code');
+      .populate("departmentId", "name code")
+      .populate("ministryId", "name code");
 
     res.status(200).json({
       success: true,
-      message: 'User permissions updated successfully',
+      message: "User permissions updated successfully",
       data: updatedUser,
     });
   } catch (error) {
@@ -520,7 +575,12 @@ export const deptAdminUpdatePermissions = async (req, res, next) => {
     const adminDeptId = req.user.departmentId?.toString();
 
     if (!adminDeptId) {
-      return res.status(403).json({ success: false, message: 'Department admin is not assigned to any department' });
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message: "Department admin is not assigned to any department",
+        });
     }
 
     const permCheck = validatePermissionsInput(req.body, { required: true });
@@ -534,17 +594,30 @@ export const deptAdminUpdatePermissions = async (req, res, next) => {
 
     const targetUser = await User.findById(userId);
     if (!targetUser) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
     }
 
     // Dept admin can only update employees in their own department
     if (targetUser.departmentId?.toString() !== adminDeptId) {
-      return res.status(403).json({ success: false, message: 'You can only update permissions for users in your own department' });
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message:
+            "You can only update permissions for users in your own department",
+        });
     }
 
     // Dept admin cannot update another admin or super admin
-    if (targetUser.role !== 'employee') {
-      return res.status(403).json({ success: false, message: 'You can only update permissions for employees' });
+    if (targetUser.role !== "employee") {
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message: "You can only update permissions for employees",
+        });
     }
 
     // Build dot-notation update for nested permissions
@@ -556,12 +629,12 @@ export const deptAdminUpdatePermissions = async (req, res, next) => {
     const updatedUser = await User.findByIdAndUpdate(
       userId,
       { $set: permissionUpdate },
-      { new: true, runValidators: true }
-    ).populate('departmentId', 'name code');
+      { new: true, runValidators: true },
+    ).populate("departmentId", "name code");
 
     res.status(200).json({
       success: true,
-      message: 'Employee permissions updated successfully',
+      message: "Employee permissions updated successfully",
       data: updatedUser,
     });
   } catch (error) {
@@ -576,14 +649,17 @@ export const deptAdminUpdatePermissions = async (req, res, next) => {
 export const getUserCounts = async (req, res, next) => {
   try {
     const currentUserId = req.user?.id || req.user?._id;
-    const currentAdminId = currentUserId && isValidObjectId(currentUserId)
-      ? new mongoose.Types.ObjectId(currentUserId)
-      : currentUserId;
+    const currentAdminId =
+      currentUserId && isValidObjectId(currentUserId)
+        ? new mongoose.Types.ObjectId(currentUserId)
+        : currentUserId;
 
     let userMatch = {};
     let deptFilter = {};
-    if (req.user?.role === 'ministry_admin' && req.user.ministryId) {
-      const deptIds = await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
+    if (req.user?.role === "ministry_admin" && req.user.ministryId) {
+      const deptIds = await Department.find({
+        ministryId: req.user.ministryId,
+      }).distinct("_id");
       userMatch = { departmentId: { $in: deptIds } };
       deptFilter = { ministryId: req.user.ministryId };
     }
@@ -594,23 +670,25 @@ export const getUserCounts = async (req, res, next) => {
         { $match: userMatch },
         {
           $facet: {
-            totalUsers: [{ $count: 'count' }],
+            totalUsers: [{ $count: "count" }],
             totalEmployees: [
-              { $match: { role: 'employee' } },
-              { $count: 'count' },
+              { $match: { role: "employee" } },
+              { $count: "count" },
             ],
             totalAuthorizedOfficers: [
               { $match: { isAuthorizedOfficer: true } },
-              { $count: 'count' },
+              { $count: "count" },
             ],
             totalAdminsExcludingHim: [
               {
                 $match: {
                   _id: { $ne: currentAdminId },
-                  role: { $in: ['super_admin', 'ministry_admin', 'department_admin'] },
+                  role: {
+                    $in: ["super_admin", "ministry_admin", "department_admin"],
+                  },
                 },
               },
-              { $count: 'count' },
+              { $count: "count" },
             ],
           },
         },
@@ -621,8 +699,10 @@ export const getUserCounts = async (req, res, next) => {
     const stats = userCountsResult?.[0] || {};
     const totalUsers = stats.totalUsers?.[0]?.count || 0;
     const totalEmployees = stats.totalEmployees?.[0]?.count || 0;
-    const totalAuthorizedOfficers = stats.totalAuthorizedOfficers?.[0]?.count || 0;
-    const totalAdminsExcludingHim = stats.totalAdminsExcludingHim?.[0]?.count || 0;
+    const totalAuthorizedOfficers =
+      stats.totalAuthorizedOfficers?.[0]?.count || 0;
+    const totalAdminsExcludingHim =
+      stats.totalAdminsExcludingHim?.[0]?.count || 0;
 
     res.status(200).json({
       success: true,
@@ -662,11 +742,21 @@ export const listUsers = async (req, res, next) => {
     const query = {};
 
     // Filter by Ministry for Ministry Admin
-    if (req.user?.role === 'ministry_admin' && req.user.ministryId) {
-      const ministryDeptIds = await Department.find({ ministryId: req.user.ministryId }).distinct('_id');
+    if (req.user?.role === "ministry_admin" && req.user.ministryId) {
+      const ministryDeptIds = await Department.find({
+        ministryId: req.user.ministryId,
+      }).distinct("_id");
       if (departmentId) {
-        if (!ministryDeptIds.some((id) => id.toString() === departmentId.toString())) {
-          return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+        if (
+          !ministryDeptIds.some(
+            (id) => id.toString() === departmentId.toString(),
+          )
+        ) {
+          return res
+            .status(200)
+            .json(
+              formatPaginatedResponse({ total: 0, page, pageSize, data: [] }),
+            );
         }
         query.departmentId = departmentId;
       } else {
@@ -677,9 +767,9 @@ export const listUsers = async (req, res, next) => {
     }
 
     // 1. Text Search across name, employee ID, email, designation
-    const searchText = (search || q || '').trim();
+    const searchText = (search || q || "").trim();
     if (searchText) {
-      const regex = new RegExp(searchText, 'i');
+      const regex = new RegExp(searchText, "i");
       query.$or = [
         { name: regex },
         { employeeId: regex },
@@ -689,19 +779,30 @@ export const listUsers = async (req, res, next) => {
     }
 
     // 3. Admin / Employee / Specific Role Filter
-    if (onlyAdmins === 'true' || adminOnly === 'true') {
-      query.role = { $in: ['super_admin', 'department_admin'] };
-    } else if (onlyEmployees === 'true' || employeesOnly === 'true') {
-      query.role = 'employee';
-    } else if (role && ['super_admin', 'ministry_admin', 'department_admin', 'employee'].includes(role.toLowerCase())) {
+    if (onlyAdmins === "true" || adminOnly === "true") {
+      query.role = { $in: ["super_admin", "department_admin"] };
+    } else if (onlyEmployees === "true" || employeesOnly === "true") {
+      query.role = "employee";
+    } else if (
+      role &&
+      [
+        "super_admin",
+        "ministry_admin",
+        "department_admin",
+        "employee",
+      ].includes(role.toLowerCase())
+    ) {
       query.role = role.toLowerCase();
     }
 
     // 4. Authorized Officer Filter
     if (isAuthorizedOfficer !== undefined) {
-      if (isAuthorizedOfficer === 'true' || isAuthorizedOfficer === true) {
+      if (isAuthorizedOfficer === "true" || isAuthorizedOfficer === true) {
         query.isAuthorizedOfficer = true;
-      } else if (isAuthorizedOfficer === 'false' || isAuthorizedOfficer === false) {
+      } else if (
+        isAuthorizedOfficer === "false" ||
+        isAuthorizedOfficer === false
+      ) {
         query.isAuthorizedOfficer = false;
       }
     }
@@ -723,9 +824,9 @@ export const listUsers = async (req, res, next) => {
 
     // 6. Sorting
     let sort = { createdAt: -1 };
-    if (sortAlphabetical === 'asc') {
+    if (sortAlphabetical === "asc") {
       sort = { name: 1 };
-    } else if (sortAlphabetical === 'desc') {
+    } else if (sortAlphabetical === "desc") {
       sort = { name: -1 };
     }
 
@@ -733,8 +834,8 @@ export const listUsers = async (req, res, next) => {
       User.countDocuments(query),
       User.find(query)
         .populate([
-          { path: 'departmentId', select: 'name code' },
-          { path: 'ministryId', select: 'name code' },
+          { path: "departmentId", select: "name code" },
+          { path: "ministryId", select: "name code" },
         ])
         .sort(sort)
         .skip(skip)
@@ -747,7 +848,7 @@ export const listUsers = async (req, res, next) => {
         page,
         pageSize,
         data: users,
-      })
+      }),
     );
   } catch (error) {
     next(error);
@@ -763,17 +864,19 @@ export const getUserDashboardSummary = async (req, res, next) => {
   try {
     const userId = req.user.id || req.user._id;
     const userRole = req.user.role;
-    const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
+    const userObjId = isValidObjectId(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : userId;
 
     const docScopeStages = buildDocumentScopePipelineStages({
       user: req.user,
-      baseMatch: { status: { $ne: 'withdrawn' } },
+      baseMatch: { status: { $ne: "withdrawn" } },
       includeCreatedByForDeptAdmin: true,
     });
 
     const canApprove =
-      userRole === 'super_admin' ||
-      userRole === 'department_admin' ||
+      userRole === "super_admin" ||
+      userRole === "department_admin" ||
       Boolean(req.user.permissions?.canViewApprovals);
 
     // Run single-roundtrip Document aggregation (with $lookup scoping) and Notification pipeline
@@ -782,55 +885,54 @@ export const getUserDashboardSummary = async (req, res, next) => {
         ...docScopeStages,
         {
           $facet: {
-            totalFileAccessCount: [
-              { $count: 'count' },
-            ],
+            totalFileAccessCount: [{ $count: "count" }],
             pendingFiles: canApprove
               ? [
                   {
                     $lookup: {
-                      from: 'documentfiles',
-                      let: { docId: '$_id' },
+                      from: "documentfiles",
+                      let: { docId: "$_id" },
                       pipeline: [
                         {
                           $match: {
-                            $expr: { $eq: ['$documentId', '$$docId'] },
-                            status: 'pending',
+                            $expr: { $eq: ["$documentId", "$$docId"] },
+                            status: "pending",
                           },
                         },
                         { $limit: 1 },
                         { $project: { _id: 1 } },
                       ],
-                      as: 'attachedFiles',
+                      as: "attachedFiles",
                     },
                   },
-                  { $match: { 'attachedFiles.0': { $exists: true } } },
-                  { $count: 'count' },
+                  { $match: { "attachedFiles.0": { $exists: true } } },
+                  { $count: "count" },
                 ]
-              : [{ $match: { _id: null } }, { $count: 'count' }],
+              : [{ $match: { _id: null } }, { $count: "count" }],
           },
         },
       ]),
       Notification.aggregate([
         {
           $match: {
-            broadcast: 'self',
+            broadcast: "self",
             createdBy: userObjId,
-            status: { $ne: 'archived' },
+            status: { $ne: "archived" },
           },
         },
-        { $count: 'count' },
+        { $count: "count" },
       ]),
     ]);
 
     const docMetrics = docMetricsResult?.[0];
-    const totalFileAccessCount = docMetrics?.totalFileAccessCount?.[0]?.count || 0;
+    const totalFileAccessCount =
+      docMetrics?.totalFileAccessCount?.[0]?.count || 0;
     const pendingFiles = docMetrics?.pendingFiles?.[0]?.count || 0;
     const totalSelfNotificationCount = notifMetricsResult?.[0]?.count || 0;
 
     res.status(200).json({
       success: true,
-      message: 'User summary counts retrieved successfully',
+      message: "User summary counts retrieved successfully",
       data: {
         totalFileAccessCount,
         pendingFiles,
@@ -849,33 +951,45 @@ export const getUserDashboardSummary = async (req, res, next) => {
 export const getTargetUserOptions = async (req, res, next) => {
   try {
     const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
-    const { search, q, excludeSelf = 'true' } = req.query;
+    const { search, q, excludeSelf = "true" } = req.query;
 
     const matchStage = { isActive: true };
 
     // Role-based user scope
     const { role, ministryId, departmentId } = req.user || {};
-    if (role === 'ministry_admin') {
+    if (role === "ministry_admin") {
       if (!ministryId) {
-        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+        return res
+          .status(200)
+          .json(
+            formatPaginatedResponse({ total: 0, page, pageSize, data: [] }),
+          );
       }
       matchStage.ministryId = new mongoose.Types.ObjectId(ministryId);
-    } else if (role === 'department_admin' || role === 'employee') {
+    } else if (role === "department_admin" || role === "employee") {
       if (!departmentId) {
-        return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+        return res
+          .status(200)
+          .json(
+            formatPaginatedResponse({ total: 0, page, pageSize, data: [] }),
+          );
       }
       matchStage.departmentId = new mongoose.Types.ObjectId(departmentId);
     }
 
     const currentUserId = req.user?.id || req.user?._id;
-    if (String(excludeSelf).toLowerCase() !== 'false' && currentUserId && isValidObjectId(currentUserId)) {
+    if (
+      String(excludeSelf).toLowerCase() !== "false" &&
+      currentUserId &&
+      isValidObjectId(currentUserId)
+    ) {
       matchStage._id = { $ne: new mongoose.Types.ObjectId(currentUserId) };
     }
 
-    const searchText = String(search || q || '').trim();
+    const searchText = String(search || q || "").trim();
     if (searchText) {
-      const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escaped, 'i');
+      const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
       matchStage.$or = [{ name: regex }, { designation: regex }];
     }
 
@@ -884,14 +998,14 @@ export const getTargetUserOptions = async (req, res, next) => {
       { $sort: { name: 1, _id: 1 } },
       {
         $facet: {
-          metadata: [{ $count: 'total' }],
+          metadata: [{ $count: "total" }],
           data: [
             { $skip: skip },
             { $limit: pageSize },
             {
               $project: {
                 _id: 0,
-                userid: '$_id',
+                userid: "$_id",
                 name: 1,
                 designation: 1,
               },
@@ -910,7 +1024,7 @@ export const getTargetUserOptions = async (req, res, next) => {
         page,
         pageSize,
         data,
-      })
+      }),
     );
   } catch (error) {
     next(error);
