@@ -2,6 +2,7 @@ import express from 'express';
 import morgan from 'morgan';
 import path from 'node:path';
 import apiRoutes from './routes/api.routes.js';
+import { corsMiddleware } from './middlewares/cors.middleware.js';
 import { notFoundHandler, errorHandler } from './middlewares/error.middleware.js';
 import { appConfig } from './config/app.config.js';
 
@@ -9,6 +10,9 @@ const app = express();
 
 // HTTP request logger
 app.use(morgan('dev'));
+
+// CORS configuration (reads allowed origin(s) from FRONTEND_URL)
+app.use(corsMiddleware);
 
 // Body parsers: fast-path standard JSON and only strip inline comments when present (e.g. Postman)
 app.use(express.text({ type: ['application/json', 'text/plain'] }));

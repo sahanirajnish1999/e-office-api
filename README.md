@@ -149,6 +149,7 @@ Create a `.env` file from `.env.example`:
 
 ```env
 PORT=3000
+FRONTEND_URL=http://localhost:5173
 MONGODB_URI=mongodb://127.0.0.1:27017/express_node_db
 JWT_SECRET=super_secret_jwt_key_example
 JWT_EXPIRES_IN=1d
