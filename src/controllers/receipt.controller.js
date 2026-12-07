@@ -354,7 +354,7 @@ const buildFileLookup = () => [
       from: 'receiptfiles',
       localField: '_id',
       foreignField: 'receiptId',
-      pipeline: [{ $limit: 1 }, { $project: { _id: 0, originalName: 1 } }],
+      pipeline: [{ $limit: 1 }, { $project: { _id: 0, originalName: 1, fileUrl: 1 } }],
       as: 'file',
     },
   },
