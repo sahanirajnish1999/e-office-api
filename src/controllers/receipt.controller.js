@@ -311,7 +311,7 @@ const applyCommonReceiptFilters = (filter, { year, nature, mainCategory } = {}) 
 const toObjId = (val) => (val && isValidObjectId(val) ? new mongoose.Types.ObjectId(val) : val);
 
 const RECEIPT_RESPONSE_PROJECTION = {
-  _id: 0,
+  _id: 1,
   receiptNumber: 1,
   number: 1,
   subject: 1,
@@ -662,101 +662,136 @@ const getAdminScopedReceipts = async (req, res) => {
  * Helper: Fetch a single receipt by ID with populated references and chronological movements.
  * Triggered when ?receiptId=<objectId> is provided.
  */
-const getSingleReceiptDetails = async (req, res, receiptId, scope = '') => {
+const getSingleReceiptDetails = async (req, res, receiptId, { includeDetailFields = false } = {}) => {
   // 1. Validate MongoDB ObjectId format before querying
   if (!isValidObjectId(receiptId)) {
     return res.status(400).json({ success: false, message: 'Invalid receiptId format' });
   }
 
-  // 2. Aggregate receipt with department, sender contact, file, and movements
-  const [receipt] = await Receipt.aggregate([
+  const pipeline = [
     { $match: { _id: toObjId(receiptId) } },
     { $limit: 1 },
-    ...buildReceiptPopulationLookups(),
     {
       $lookup: {
-        from: 'receiptmovements',
-        let: { receiptId: '$_id' },
-        pipeline: [
-          { $match: { $expr: { $eq: ['$receiptId', '$$receiptId'] } } },
-          { $sort: { sentAt: -1 } }, // Latest movement first
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'fromUserId',
-              foreignField: '_id',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
-              as: 'fromUserId',
-            },
-          },
-          { $unwind: { path: '$fromUserId', preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'toUserId',
-              foreignField: '_id',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
-              as: 'toUserId',
-            },
-          },
-          { $unwind: { path: '$toUserId', preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'ccUsers',
-              foreignField: '_id',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1, designation: 1 } }],
-              as: 'ccUsers',
-            },
-          },
-        ],
-        as: 'movements',
+        from: 'departments',
+        localField: 'departmentId',
+        foreignField: '_id',
+        pipeline: [{ $project: { _id: 1, code: 1, name: 1 } }],
+        as: 'departmentId',
       },
     },
-    { $project: { __v: 0 } },
-  ]);
+    { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
+    {
+      $lookup: {
+        from: 'documentcontacts',
+        localField: '_id',
+        foreignField: 'receiptId',
+        pipeline: [
+          { $limit: 1 },
+          {
+            $project: includeDetailFields
+              ? { _id: 1, name: 1, email: 1, designation: 1, address: 1 }
+              : { _id: 1, name: 1, email: 1 },
+          },
+        ],
+        as: 'contactDetails',
+      },
+    },
+    { $unwind: { path: '$contactDetails', preserveNullAndEmptyArrays: true } },
+    ...buildFileLookup(),
+  ];
+
+  if (includeDetailFields) {
+    pipeline.push(
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'createdBy',
+          foreignField: '_id',
+          pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+          as: 'createdBy',
+        },
+      },
+      { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'receiptmovements',
+          let: { receiptId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $eq: ['$receiptId', '$$receiptId'] } } },
+            { $sort: { sentAt: -1 } },
+            { $limit: 1 },
+            { $project: { _id: 1, status: 1, toUserId: 1 } },
+          ],
+          as: '_latestMov',
+        },
+      }
+    );
+  }
+
+  pipeline.push({ $project: { __v: 0 } });
+
+  const [receipt] = await Receipt.aggregate(pipeline);
 
   if (!receipt) {
     return res.status(404).json({ success: false, message: 'Receipt not found' });
   }
 
-  const cleanScope = String(scope || '').trim().toLowerCase();
-  const userId = req.user?.id || req.user?._id;
-  const latestMovement = receipt.movements?.[0];
+  if (includeDetailFields) {
+    const userId = req.user?.id || req.user?._id;
+    const latestMovement = receipt._latestMov?.[0];
 
-  if (
-    cleanScope === 'inbox' &&
-    userId &&
-    latestMovement &&
-    latestMovement.status === 'sent' &&
-    latestMovement.toUserId?._id?.toString() === userId.toString() &&
-    !isUnmockedOffline(ReceiptMovement, 'findOneAndUpdate')
-  ) {
-    const now = new Date();
-    const [updatedMov] = await Promise.all([
-      ReceiptMovement.findOneAndUpdate(
-        { _id: latestMovement._id, status: 'sent', toUserId: toObjId(userId) },
-        { $set: { status: 'received', receivedAt: now } },
-        { new: true }
-      ),
-      !isUnmockedOffline(Receipt, 'updateOne')
-        ? Receipt.updateOne(
-            { _id: receipt._id, status: 'sent' },
-            { $set: { status: 'inbox' } }
-          )
-        : Promise.resolve(),
-    ]);
-
-    if (updatedMov) {
-      latestMovement.status = 'received';
-      latestMovement.receivedAt = updatedMov.receivedAt || now;
-      if (receipt.status === 'sent') {
-        receipt.status = 'inbox';
-      }
+    if (
+      userId &&
+      latestMovement &&
+      latestMovement.status === 'sent' &&
+      latestMovement.toUserId?.toString() === userId.toString() &&
+      !isUnmockedOffline(ReceiptMovement, 'findOneAndUpdate')
+    ) {
+      const now = new Date();
+      await Promise.all([
+        ReceiptMovement.findOneAndUpdate(
+          { _id: latestMovement._id, status: 'sent', toUserId: toObjId(userId) },
+          { $set: { status: 'received', receivedAt: now } },
+          { new: true }
+        ),
+        !isUnmockedOffline(Receipt, 'updateOne')
+          ? Receipt.updateOne(
+              { _id: receipt._id, status: 'sent' },
+              { $set: { status: 'inbox' } }
+            )
+          : Promise.resolve(),
+      ]);
     }
+
+    const detailData = {
+      _id: receipt._id,
+      receiptNumber: receipt.receiptNumber,
+      nature: receipt.nature,
+      number: receipt.number,
+      senderType: receipt.senderType,
+      diaryDate: receipt.diaryDate,
+      letterDate: receipt.letterDate,
+      remarks: receipt.remarks,
+      receivedDate: receipt.receivedDate,
+      createdBy: receipt.createdBy,
+      formsOfCommunication: receipt.formsOfCommunication,
+      language: receipt.language,
+      deliveryMode: receipt.deliveryMode,
+      mainCategory: receipt.mainCategory,
+      subCategory: receipt.subCategory,
+      compNo: receipt.compNo,
+      subject: receipt.subject,
+      departmentId: receipt.departmentId,
+      contactDetails: receipt.contactDetails,
+      file: receipt.file,
+    };
+
+    return res.status(200).json({ success: true, data: detailData });
   }
 
   const responseData = {
+    _id: receipt._id,
     receiptNumber: receipt.receiptNumber,
     number: receipt.number,
     subject: receipt.subject,
@@ -774,6 +809,20 @@ const getSingleReceiptDetails = async (req, res, receiptId, scope = '') => {
 };
 
 /**
+ * GET /api/receipts/:id
+ * Single receipt detail endpoint with auto-receive for the current recipient.
+ */
+export const getReceiptById = async (req, res, next) => {
+  try {
+    return await getSingleReceiptDetails(req, res, String(req.params.id || '').trim(), {
+      includeDetailFields: true,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * GET /api/receipts
  * Unified Receipt Retrieval Endpoint.
  *
@@ -788,7 +837,7 @@ export const getReceipts = async (req, res, next) => {
 
     // Priority 1: Single receipt lookup by ID
     if (receiptId !== undefined && String(receiptId).trim() !== '') {
-      return await getSingleReceiptDetails(req, res, String(receiptId).trim(), scope);
+      return await getSingleReceiptDetails(req, res, String(receiptId).trim());
     }
 
     // Priority 2: Admin-scoped receipt listing

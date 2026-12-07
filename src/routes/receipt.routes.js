@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createReceipt,
   getReceipts,
+  getReceiptById,
   forwardReceipt,
   recallReceiptForward,
   getReceiptMovements,
@@ -21,6 +22,7 @@ router.get('/', getReceipts);
 router.post('/:id/forward', forwardReceipt);
 router.post('/:id/forward/:movementId/recall', recallReceiptForward);
 router.get('/:id/movements', getReceiptMovements);
+router.get('/:id', getReceiptById);
 router.post('/:id/create-file', createFileFromReceipt);
 router.patch('/:id/close', closeReceipt);
 
