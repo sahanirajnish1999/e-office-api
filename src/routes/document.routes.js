@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createDocument,
+  updateDocument,
   searchAndListDocuments,
   getDocumentById,
   updatePermissions,
@@ -80,8 +81,7 @@ router.use(authenticateToken);
 // 1. Upload & List
 router.post(
   '/',
-  authorizeRoles('super_admin', 'department_admin'),
-  checkPermission('canUploadDocuments'),
+  checkPermission('canCreateFile'),
   upload.fields([
     { name: 'files' },
     { name: 'file', maxCount: 1 },
@@ -90,6 +90,19 @@ router.post(
   handleMulterError,
   autoCleanupOnError,
   createDocument
+);
+router.put(
+  '/:id',
+  checkPermission('canCreateFile'),
+  checkDocumentAccess('canEdit'),
+  upload.fields([
+    { name: 'files' },
+    { name: 'file', maxCount: 1 },
+    { name: 'logo', maxCount: 1 },
+  ]),
+  handleMulterError,
+  autoCleanupOnError,
+  updateDocument
 );
 router.get('/', checkPermission('canViewMyFiles'), getUnifiedDocuments);
 

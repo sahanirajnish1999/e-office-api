@@ -3880,3 +3880,221 @@ export const deleteDocument = async (req, res, next) => {
 
   return await employeeSelfDelete(req, res, next);
 };
+
+/**
+ * Update Document (PUT /api/documents/:id)
+ * Requires canCreateFile permission + document canEdit access
+ */
+export const updateDocument = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID',
+      });
+    }
+
+    const existingDoc = await Document.findOne({ _id: id, isDeleted: { $ne: true } });
+    if (!existingDoc) {
+      return res.status(404).json({
+        success: false,
+        message: 'Document not found',
+      });
+    }
+
+    const uploadedFiles = [];
+    if (req.files?.files && Array.isArray(req.files.files)) {
+      uploadedFiles.push(...req.files.files);
+    }
+    if (req.files?.file && Array.isArray(req.files.file)) {
+      uploadedFiles.push(...req.files.file);
+    } else if (req.file) {
+      uploadedFiles.push(req.file);
+    }
+    const logoFile = req.files?.logo?.[0];
+
+    const {
+      nature,
+      fileType,
+      title,
+      fileTitle,
+      subject,
+      fileSubject,
+      description,
+      priority,
+      filePriority,
+      accessControl,
+      targetAudience,
+      registrationDate,
+      fileDate,
+      highlights,
+      remarks,
+      remark,
+      openingRemarks,
+      previousReferences,
+      laterReferences,
+      topHeadline,
+      topSubHeadline,
+      topOtherDetails,
+      footerDetails,
+      logoFileName,
+      pageNumber,
+      filePageNumber,
+      language,
+      mainCategory,
+      main_category,
+      subCategory,
+      sub_category,
+    } = req.body;
+
+    const updates = {};
+
+    const nextSubject = subject ?? fileSubject ?? description;
+    if (nextSubject !== undefined) {
+      const trimmedSubject = String(nextSubject).trim();
+      if (!trimmedSubject) {
+        return res.status(400).json({
+          success: false,
+          message: 'File subject or description cannot be empty',
+        });
+      }
+      updates.subject = trimmedSubject;
+      updates.description = trimmedSubject;
+    }
+
+    const nextTitle = title ?? fileTitle;
+    if (nextTitle !== undefined) {
+      const trimmedTitle = String(nextTitle).trim();
+      if (!trimmedTitle) {
+        return res.status(400).json({
+          success: false,
+          message: 'File title cannot be empty',
+        });
+      }
+      updates.title = trimmedTitle;
+    }
+
+    if (priority !== undefined || filePriority !== undefined) {
+      const chosenPriority = normalizePriority(priority || filePriority);
+      if (!chosenPriority) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid priority '${priority || filePriority}'. Allowed options: ${VALID_PRIORITIES.join(', ')}`,
+        });
+      }
+      updates.priority = chosenPriority;
+    }
+
+    if (nature !== undefined) {
+      const chosenNature = String(nature).toLowerCase().trim();
+      if (!['electronic', 'physical'].includes(chosenNature)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid nature. Allowed options: 'electronic', 'physical'",
+        });
+      }
+      updates.nature = chosenNature;
+    }
+
+    if (fileType !== undefined) {
+      const chosenFileType = String(fileType).toLowerCase().trim();
+      if (!['non_sfs', 'sfs'].includes(chosenFileType)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fileType. Allowed options: 'non_sfs', 'sfs'",
+        });
+      }
+      updates.fileType = chosenFileType;
+    }
+
+    if (accessControl !== undefined || targetAudience !== undefined) {
+      const chosenAccess = String(accessControl || targetAudience).toLowerCase().trim();
+      if (!VALID_ACCESS_CONTROLS.includes(chosenAccess)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid accessControl. Allowed options: ${VALID_ACCESS_CONTROLS.join(', ')}`,
+        });
+      }
+      updates.accessControl = chosenAccess;
+    }
+
+    if (registrationDate !== undefined || fileDate !== undefined) {
+      updates.registrationDate = registrationDate || fileDate;
+    }
+    if (pageNumber !== undefined || filePageNumber !== undefined) {
+      updates.pageNumber = parseInt(pageNumber || filePageNumber, 10) || existingDoc.pageNumber || 1;
+    }
+    if (remarks !== undefined || remark !== undefined || openingRemarks !== undefined) {
+      updates.openingRemarks = remarks ?? remark ?? openingRemarks;
+    }
+    if (highlights !== undefined) updates.highlights = highlights;
+    if (previousReferences !== undefined) updates.previousReferences = previousReferences;
+    if (laterReferences !== undefined) updates.laterReferences = laterReferences;
+    if (topHeadline !== undefined) updates.topHeadline = topHeadline;
+    if (topSubHeadline !== undefined) updates.topSubHeadline = topSubHeadline;
+    if (topOtherDetails !== undefined) updates.topOtherDetails = topOtherDetails;
+    if (footerDetails !== undefined) updates.footerDetails = footerDetails;
+    if (language !== undefined) updates.language = language;
+    if (mainCategory !== undefined || main_category !== undefined) {
+      updates.mainCategory = mainCategory ?? main_category;
+    }
+    if (subCategory !== undefined || sub_category !== undefined) {
+      updates.subCategory = subCategory ?? sub_category;
+    }
+    if (logoFile) {
+      updates.logoFileName = logoFile.filename;
+    } else if (logoFileName !== undefined) {
+      updates.logoFileName = logoFileName;
+    }
+
+    const updatedDoc = await Document.findOneAndUpdate(
+      { _id: id, isDeleted: { $ne: true } },
+      { $set: updates },
+      { new: true, runValidators: true }
+    );
+
+    if (uploadedFiles.length > 0) {
+      const uploadTime = new Date();
+      const uploaderId = req.user.id || req.user._id;
+      const filePayloads = uploadedFiles.map((uFile) => {
+        const moved = moveToDocumentFolder(uFile.path, updatedDoc._id, 'files');
+        return {
+          documentId: updatedDoc._id,
+          uploadUserId: uploaderId,
+          uploadTime,
+          originalName: uFile.originalname || '',
+          storedFilename: moved ? moved.filename : uFile.filename,
+          filePath: moved ? moved.destPath : uFile.path,
+          fileUrl: moved ? moved.fileUrl : `/uploads/${uFile.filename}`,
+          mimeType: uFile.mimetype || '',
+          fileSize: uFile.size || 0,
+          pageNumber: updates.pageNumber || updatedDoc.pageNumber || 1,
+          status: 'approve',
+          approvedBy: uploaderId,
+          approvedAt: uploadTime,
+        };
+      });
+      await DocumentFile.insertMany(filePayloads, { ordered: false });
+    }
+
+    await DocumentLog.create({
+      fileId: updatedDoc._id,
+      fileNumber: updatedDoc.fileNumber || '',
+      userId: req.user.id || req.user._id,
+      userName: req.user.name || req.user.email || 'Unknown',
+      userRole: req.user.role || 'user',
+      departmentId: updatedDoc.departmentId || req.user.departmentId || null,
+      action: 'updated',
+      details: `Document ${updatedDoc.fileNumber || updatedDoc._id} updated`,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Document updated successfully',
+      data: updatedDoc,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
