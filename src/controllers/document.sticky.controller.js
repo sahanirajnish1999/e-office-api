@@ -1,8 +1,6 @@
 import mongoose from 'mongoose';
 import { DocumentSticky } from '../models/document.sticky.model.js';
 import { DocumentForward } from '../models/document.forward.model.js';
-import { Document } from '../models/document.model.js';
-import { User } from '../models/user.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { moveToDocumentFolder } from '../utils/file.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';

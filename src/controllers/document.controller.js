@@ -7,12 +7,9 @@ import { DocumentLog } from '../models/document.log.model.js';
 import { DocumentPermission } from '../models/document.permission.model.js';
 import { DocumentForward } from '../models/document.forward.model.js';
 import { DocumentSticky } from '../models/document.sticky.model.js';
-import { DocumentSignature } from '../models/document.signature.model.js';
 import { DocumentRemark } from '../models/document.remark.model.js';
 import { DocumentFile } from '../models/document.file.model.js';
 import { DocumentContact } from '../models/document.contact.model.js';
-import { DocumentReplica } from '../models/document.replica.model.js';
-import { VirtualStickyNote } from '../models/virtual.sticky.model.js';
 import { User } from '../models/user.model.js';
 import { Receipt } from '../models/receipt.model.js';
 import { DocumentReceipt } from '../models/document.receipt.model.js';
@@ -1207,7 +1204,6 @@ export const listDocumentPermissions = async (req, res, next) => {
  */
 export const grantDocumentPermissions = async (req, res, next) => {
   try {
-    const { id } = req.params;
     const { allowedUsers } = req.body;
 
     if (!allowedUsers || !Array.isArray(allowedUsers) || allowedUsers.length === 0) {
@@ -1271,7 +1267,7 @@ export const grantDocumentPermissions = async (req, res, next) => {
  */
 export const revokeDocumentPermission = async (req, res, next) => {
   try {
-    const { id, userId } = req.params;
+    const { userId } = req.params;
     const document = req.document;
 
     const deleted = await DocumentPermission.findOneAndDelete({
@@ -1554,7 +1550,7 @@ export const forwardDocument = async (req, res, next) => {
  */
 export const sendDraftForward = async (req, res, next) => {
   try {
-    const { id, forwardId } = req.params;
+    const { forwardId } = req.params;
     const document = req.document;
 
     const forwardRecord = await DocumentForward.findOne({
@@ -1655,7 +1651,7 @@ export const sendDraftForward = async (req, res, next) => {
  */
 export const resendForward = async (req, res, next) => {
   try {
-    const { id, forwardId } = req.params;
+    const { forwardId } = req.params;
     const { remarks, priority } = req.body;
     const document = req.document;
 
@@ -1792,7 +1788,7 @@ export const resendForward = async (req, res, next) => {
  */
 export const recallForward = async (req, res, next) => {
   try {
-    const { id, forwardId } = req.params;
+    const { forwardId } = req.params;
     const { reason, remarks } = req.body;
     const document = req.document;
 
@@ -3063,8 +3059,6 @@ export const searchAndListDocumentsAlphabetical = async (req, res, next) => {
       createdDate,
       createdDateFrom,
       createdDateTo,
-      createdAtFrom,
-      createdAtTo,
       search,
       text,
       subject,

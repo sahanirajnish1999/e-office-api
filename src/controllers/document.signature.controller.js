@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { DocumentSignature } from '../models/document.signature.model.js';
 import { Document } from '../models/document.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';

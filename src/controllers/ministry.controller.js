@@ -1,7 +1,6 @@
 import mongoose from 'mongoose';
 import { Ministry } from '../models/ministry.model.js';
 import { Department } from '../models/department.model.js';
-import { Document } from '../models/document.model.js';
 import { User } from '../models/user.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
@@ -99,7 +98,7 @@ export const listMinistries = async (req, res, next) => {
                 localField: '_id',
                 foreignField: 'ministryId',
                 as: 'departments',
-                pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+                pipeline: [{ $project: { _id: 0, name: 1 } }],
               },
             },
             // Correlate Ministry Admin User
@@ -111,7 +110,7 @@ export const listMinistries = async (req, res, next) => {
                 as: 'adminUser',
                 pipeline: [
                   { $match: { role: 'ministry_admin' } },
-                  { $project: { _id: 1, name: 1, email: 1, designation: 1 } },
+                  { $project: { _id: 0, name: 1 } },
                   { $limit: 1 },
                 ],
               },
@@ -122,13 +121,10 @@ export const listMinistries = async (req, res, next) => {
                 id: { $toString: '$_id' },
                 name: 1,
                 code: 1,
-                description: 1,
                 headOfMinistry: 1,
                 departmentsCount: { $size: '$departments' },
                 departments: '$departments',
                 admin: { $ifNull: [{ $arrayElemAt: ['$adminUser', 0] }, null] },
-                createdAt: 1,
-                updatedAt: 1,
               },
             },
           ],

@@ -61,7 +61,6 @@ import {
   createVirtualSticky,
   getVirtualStickies,
 } from '../controllers/virtual.sticky.controller.js';
-import { getUserDashboardSummary } from '../controllers/user.controller.js';
 import documentSignatureRoutes from './document.signature.routes.js';
 import { authenticateToken } from '../middlewares/auth.middleware.js';
 import { authorizeRoles } from '../middlewares/role.middleware.js';
