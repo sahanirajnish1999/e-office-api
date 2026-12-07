@@ -292,7 +292,7 @@ export const createReceipt = async (req, res, next) => {
   }
 };
 
-const applyCommonReceiptFilters = (filter, { year, nature, mainCategory, status, search } = {}) => {
+const applyCommonReceiptFilters = (filter, { year, nature, mainCategory } = {}) => {
   if (year && /^\d{4}$/.test(String(year).trim())) {
     const y = String(year).trim();
     filter.diaryDate = {
@@ -306,147 +306,96 @@ const applyCommonReceiptFilters = (filter, { year, nature, mainCategory, status,
   if (mainCategory) {
     filter.mainCategory = String(mainCategory).trim();
   }
-  if (status && ['created', 'inbox', 'sent', 'attached', 'closed'].includes(String(status).trim().toLowerCase())) {
-    filter.status = String(status).trim().toLowerCase();
-  }
-  if (search && String(search).trim()) {
-    const regex = new RegExp(String(search).trim(), 'i');
-    filter.$and = filter.$and || [];
-    filter.$and.push({
-      $or: [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }, { number: regex }],
-    });
-  }
 };
 
 const toObjId = (val) => (val && isValidObjectId(val) ? new mongoose.Types.ObjectId(val) : val);
 
-const buildReceiptPopulationLookups = ({ includeMinistry = false, includeAttachedSubject = false } = {}) => [
+const RECEIPT_RESPONSE_PROJECTION = {
+  _id: 0,
+  receiptNumber: 1,
+  number: 1,
+  subject: 1,
+  mainCategory: 1,
+  language: 1,
+  formsOfCommunication: 1,
+  contactDetails: 1,
+  nature: 1,
+  deliveryMode: 1,
+  departmentId: 1,
+  file: 1,
+};
+
+const buildDeptAndContactLookups = () => [
   {
     $lookup: {
       from: 'departments',
       localField: 'departmentId',
       foreignField: '_id',
-      pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+      pipeline: [{ $project: { _id: 1, code: 1, name: 1 } }],
       as: 'departmentId',
     },
   },
   { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
-  ...(includeMinistry
-    ? [
-        {
-          $lookup: {
-            from: 'ministries',
-            localField: 'ministryId',
-            foreignField: '_id',
-            pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
-            as: 'ministryId',
-          },
-        },
-        { $unwind: { path: '$ministryId', preserveNullAndEmptyArrays: true } },
-      ]
-    : []),
-  {
-    $lookup: {
-      from: 'users',
-      localField: 'createdBy',
-      foreignField: '_id',
-      pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
-      as: 'createdBy',
-    },
-  },
-  { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
-  {
-    $lookup: {
-      from: 'users',
-      localField: 'currentHolderId',
-      foreignField: '_id',
-      pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
-      as: 'currentHolderId',
-    },
-  },
-  { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
-  {
-    $lookup: {
-      from: 'documents',
-      localField: 'attachedToFileId',
-      foreignField: '_id',
-      pipeline: [
-        {
-          $project: {
-            _id: 1,
-            fileNumber: 1,
-            title: 1,
-            ...(includeAttachedSubject ? { subject: 1 } : {}),
-          },
-        },
-      ],
-      as: 'attachedToFileId',
-    },
-  },
-  { $unwind: { path: '$attachedToFileId', preserveNullAndEmptyArrays: true } },
   {
     $lookup: {
       from: 'documentcontacts',
       localField: '_id',
       foreignField: 'receiptId',
-      pipeline: [{ $limit: 1 }],
+      pipeline: [{ $limit: 1 }, { $project: { _id: 1, name: 1, email: 1 } }],
       as: 'contactDetails',
     },
   },
   { $unwind: { path: '$contactDetails', preserveNullAndEmptyArrays: true } },
+];
+
+const buildFileLookup = () => [
   {
     $lookup: {
       from: 'receiptfiles',
       localField: '_id',
       foreignField: 'receiptId',
-      pipeline: [{ $limit: 1 }],
+      pipeline: [{ $limit: 1 }, { $project: { _id: 0, originalName: 1 } }],
       as: 'file',
     },
   },
   { $unwind: { path: '$file', preserveNullAndEmptyArrays: true } },
 ];
 
-const buildReceiptFacetStage = ({
-  skip,
-  pageSize,
-  includeMinistry = false,
-  annotateCcRole = false,
-  userObjId = null,
-}) => {
+const buildReceiptPopulationLookups = () => [
+  ...buildDeptAndContactLookups(),
+  ...buildFileLookup(),
+];
+
+const buildSearchStages = (search) => {
+  const cleanSearch = search !== undefined ? String(search).trim() : '';
+  if (!cleanSearch) return [];
+  const regex = new RegExp(cleanSearch, 'i');
+  return [
+    ...buildDeptAndContactLookups(),
+    {
+      $match: {
+        $or: [
+          { receiptNumber: regex },
+          { subject: regex },
+          { number: regex },
+          { 'contactDetails.name': regex },
+          { 'contactDetails.email': regex },
+          { 'departmentId.name': regex },
+          { 'departmentId.code': regex },
+        ],
+      },
+    },
+  ];
+};
+
+const buildReceiptFacetStage = ({ skip, pageSize, hasSearch = false }) => {
   const paginatedData = [
     { $sort: { diaryDate: -1, createdAt: -1 } },
     { $skip: skip },
     { $limit: pageSize },
+    ...(hasSearch ? buildFileLookup() : buildReceiptPopulationLookups()),
+    { $project: RECEIPT_RESPONSE_PROJECTION },
   ];
-
-  if (annotateCcRole) {
-    paginatedData.push(
-      {
-        $addFields: {
-          _isMainHolder: { $eq: ['$currentHolderId', userObjId] },
-          _isCcMatch: { $in: [true, { $ifNull: ['$_userMovs.isCc', []] }] },
-        },
-      },
-      {
-        $addFields: {
-          isCcCopy: { $and: [{ $not: ['$_isMainHolder'] }, '$_isCcMatch'] },
-          receiptRole: {
-            $cond: [{ $and: [{ $not: ['$_isMainHolder'] }, '$_isCcMatch'] }, 'cc', 'main'],
-          },
-        },
-      }
-    );
-  }
-
-  paginatedData.push(...buildReceiptPopulationLookups({ includeMinistry }), {
-    $project: {
-      __v: 0,
-      _userMovs: 0,
-      _isMainHolder: 0,
-      _isCcMatch: 0,
-      _minDept: 0,
-    },
-  });
 
   return {
     $facet: {
@@ -466,7 +415,7 @@ const buildReceiptFacetStage = ({
  * Supports ?scope=inbox | created | sent (or omitted for all role-accessible receipts).
  */
 const getUserScopedReceipts = async (req, res) => {
-  const { scope, year, nature, mainCategory, status, search } = req.query;
+  const { scope, year, nature, mainCategory, search } = req.query;
   const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
   const userId = req.user.id || req.user._id;
   const userObjId = toObjId(userId);
@@ -505,8 +454,8 @@ const getUserScopedReceipts = async (req, res) => {
     ];
   }
 
-  // 4. Apply shared receipt query filters (year, nature, mainCategory, status, search)
-  applyCommonReceiptFilters(filter, { year, nature, mainCategory, status, search });
+  // 4. Apply shared receipt query filters (year, nature, mainCategory)
+  applyCommonReceiptFilters(filter, { year, nature, mainCategory });
 
   const pipeline = [{ $match: filter }];
   const needMovementLookup =
@@ -570,13 +519,14 @@ const getUserScopedReceipts = async (req, res) => {
     pipeline.push({ $match: postLookupAnd.length === 1 ? postLookupAnd[0] : { $and: postLookupAnd } });
   }
 
-  // 7. Paginate, populate references, and annotate CC copy status
+  // 7. Apply post-RBAC text search, then paginate and project response fields
+  const searchStages = buildSearchStages(search);
   pipeline.push(
+    ...searchStages,
     buildReceiptFacetStage({
       skip,
       pageSize,
-      annotateCcRole: true,
-      userObjId,
+      hasSearch: searchStages.length > 0,
     })
   );
 
@@ -690,14 +640,16 @@ const getAdminScopedReceipts = async (req, res) => {
     ];
   }
 
-  // 3. Apply shared receipt query filters (year, nature, mainCategory, status, search)
+  // 3. Apply shared receipt query filters (year, nature, mainCategory)
   applyCommonReceiptFilters(filter, req.query);
 
-  // 4. Paginate and populate references (including ministry details for admin view)
+  // 4. Apply post-RBAC text search, then paginate and populate references
+  const searchStages = buildSearchStages(req.query.search);
   const [result] = await Receipt.aggregate([
     { $match: filter },
     ...postStages,
-    buildReceiptFacetStage({ skip, pageSize, includeMinistry: true }),
+    ...searchStages,
+    buildReceiptFacetStage({ skip, pageSize, hasSearch: searchStages.length > 0 }),
   ]);
 
   const total = result?.totalCount?.[0]?.total || 0;
@@ -716,11 +668,11 @@ const getSingleReceiptDetails = async (req, res, receiptId, scope = '') => {
     return res.status(400).json({ success: false, message: 'Invalid receiptId format' });
   }
 
-  // 2. Aggregate receipt with department, users, attached file subject, sender contact, file, and movements
+  // 2. Aggregate receipt with department, sender contact, file, and movements
   const [receipt] = await Receipt.aggregate([
     { $match: { _id: toObjId(receiptId) } },
     { $limit: 1 },
-    ...buildReceiptPopulationLookups({ includeAttachedSubject: true }),
+    ...buildReceiptPopulationLookups(),
     {
       $lookup: {
         from: 'receiptmovements',
@@ -804,7 +756,21 @@ const getSingleReceiptDetails = async (req, res, receiptId, scope = '') => {
     }
   }
 
-  return res.status(200).json({ success: true, data: receipt });
+  const responseData = {
+    receiptNumber: receipt.receiptNumber,
+    number: receipt.number,
+    subject: receipt.subject,
+    mainCategory: receipt.mainCategory,
+    language: receipt.language,
+    formsOfCommunication: receipt.formsOfCommunication,
+    contactDetails: receipt.contactDetails,
+    nature: receipt.nature,
+    deliveryMode: receipt.deliveryMode,
+    departmentId: receipt.departmentId,
+    file: receipt.file,
+  };
+
+  return res.status(200).json({ success: true, data: responseData });
 };
 
 /**
