@@ -218,6 +218,10 @@ export const approveSticky = async (req, res, next) => {
  */
 export const updateSticky = async (req, res, next) => {
   try {
+    if (req.body?.status !== undefined) {
+      return await approveSticky(req, res, next);
+    }
+
     const stickyId = req.params.stickyId || req.params.id;
     const targetDocId = req.params.id && req.params.stickyId ? req.params.id : null;
 

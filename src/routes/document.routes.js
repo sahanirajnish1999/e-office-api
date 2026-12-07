@@ -31,6 +31,10 @@ import {
   getDocumentReceipts,
   detachDocumentReceipt,
   getDocumentSendPreview,
+  getUnifiedDocuments,
+  getUnifiedDocumentCounts,
+  getUnifiedDocumentLogs,
+  deleteDocument,
 } from '../controllers/document.controller.js';
 import {
   createReplica,
@@ -87,11 +91,11 @@ router.post(
   autoCleanupOnError,
   createDocument
 );
-router.get('/', checkPermission('canViewMyFiles'), searchAndListDocuments);
+router.get('/', checkPermission('canViewMyFiles'), getUnifiedDocuments);
 
 // 2. Document Details & Logs
-router.get('/logs', authorizeRoles('super_admin', 'ministry_admin'), getAllDocumentLogs);
-router.get('/files/counts', authorizeRoles('super_admin', 'ministry_admin'), getDocumentFileCounts);
+router.get('/logs', getUnifiedDocumentLogs);
+router.get('/files/counts', getUnifiedDocumentCounts);
 router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts);
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
 router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments);
@@ -255,5 +259,6 @@ router.delete(
   departmentDelete
 );
 router.delete('/:id/permanent', authorizeRoles('super_admin'), checkPermission('canDeletePermanent'), permanentDelete);
+router.delete('/:id', checkDocumentAccess('canView'), deleteDocument);
 
 export default router;

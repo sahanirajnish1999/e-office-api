@@ -15,6 +15,7 @@ import { Receipt } from '../models/receipt.model.js';
 import { DocumentReceipt } from '../models/document.receipt.model.js';
 import { Notification } from '../models/notification.model.js';
 import { DOCUMENT_OPTIONS } from '../config/document.options.js';
+import { getDocumentFileCounts } from './document.file.controller.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
@@ -574,6 +575,184 @@ export const searchAndListDocuments = async (req, res, next) => {
 
     // Pagination
     const { page, pageSize, skip } = getPaginationParams(req.query);
+    const userId = req.user?.id || req.user?._id;
+    const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
+    const isAdminRole = ['super_admin', 'ministry_admin', 'department_admin'].includes(req.user?.role);
+    const createdByLookupStages = isAdminRole
+      ? [
+          {
+            $lookup: {
+              from: 'users',
+              localField: 'createdBy',
+              foreignField: '_id',
+              as: 'createdBy',
+              pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+            },
+          },
+          { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+        ]
+      : [];
+
+    let paginatedDataStages;
+    if (cleanScope === 'created') {
+      paginatedDataStages = [
+        { $sort: sortOptions },
+        { $skip: skip },
+        { $limit: pageSize },
+        ...createdByLookupStages,
+        {
+          $project: {
+            _id: 1,
+            compNo: 1,
+            fileNumber: 1,
+            subject: 1,
+            mainCategory: 1,
+            subCategory: 1,
+            createdAt: 1,
+            ...(isAdminRole ? { createdBy: 1 } : {}),
+          },
+        },
+      ];
+    } else if (cleanScope === 'sent' || cleanScope === 'inbox') {
+      const fwdMatch = {
+        $expr: { $eq: ['$documentId', '$$docId'] },
+        status: { $in: ['sent', 'resend', 'receive'] },
+      };
+      if (cleanScope === 'sent' && userObjId) {
+        fwdMatch.forwardedBy = userObjId;
+      }
+
+      paginatedDataStages = [
+        { $sort: sortOptions },
+        { $skip: skip },
+        { $limit: pageSize },
+        {
+          $lookup: {
+            from: 'documentforwards',
+            let: { docId: '$_id' },
+            pipeline: [
+              { $match: fwdMatch },
+              { $sort: { sentAt: -1 } },
+              { $limit: 1 },
+              {
+                $lookup: {
+                  from: 'users',
+                  localField: 'targetUserId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+                  as: 'targetUser',
+                },
+              },
+              { $unwind: { path: '$targetUser', preserveNullAndEmptyArrays: true } },
+              {
+                $lookup: {
+                  from: 'departments',
+                  localField: 'targetDepartmentId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { _id: 0, name: 1 } }],
+                  as: 'targetDept',
+                },
+              },
+              { $unwind: { path: '$targetDept', preserveNullAndEmptyArrays: true } },
+              {
+                $project: {
+                  _id: 0,
+                  sentAt: 1,
+                  dueDate: 1,
+                  status: 1,
+                  receivedTime: 1,
+                  targetUser: 1,
+                  targetDept: 1,
+                },
+              },
+            ],
+            as: '_latestFwd',
+          },
+        },
+        { $unwind: { path: '$_latestFwd', preserveNullAndEmptyArrays: true } },
+        ...createdByLookupStages,
+        {
+          $project: {
+            _id: 1,
+            compNo: 1,
+            fileNumber: 1,
+            subject: 1,
+            mainCategory: 1,
+            subCategory: 1,
+            createdAt: 1,
+            ...(isAdminRole ? { createdBy: 1 } : {}),
+            sendTo: {
+              _id: '$_latestFwd.targetUser._id',
+              name: '$_latestFwd.targetUser.name',
+              departmentName: '$_latestFwd.targetDept.name',
+              designation: '$_latestFwd.targetUser.designation',
+            },
+            sendAT: '$_latestFwd.sentAt',
+            dueDate: '$_latestFwd.dueDate',
+            ...(cleanScope === 'sent'
+              ? { isReceived: { $eq: ['$_latestFwd.status', 'receive'] } }
+              : { receivedAt: '$_latestFwd.receivedTime', openingRemarks: 1 }),
+          },
+        },
+      ];
+    } else {
+      paginatedDataStages = [
+        { $sort: sortOptions },
+        { $skip: skip },
+        { $limit: pageSize },
+        {
+          $lookup: {
+            from: 'departments',
+            localField: 'departmentId',
+            foreignField: '_id',
+            as: 'departmentId',
+            pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+          },
+        },
+        { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'users',
+            localField: 'createdBy',
+            foreignField: '_id',
+            as: 'createdBy',
+            pipeline: [{ $project: { _id: 1, name: 1, email: 1 } }],
+          },
+        },
+        { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'users',
+            localField: 'currentHolderId',
+            foreignField: '_id',
+            as: 'currentHolderId',
+            pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
+          },
+        },
+        { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
+        {
+          $addFields: {
+            fileTitle: '$title',
+            fileSubject: '$subject',
+            filePriority: '$priority',
+            fileDate: '$registrationDate',
+            targetAudience: '$accessControl',
+          },
+        },
+        {
+          $project: {
+            __v: 0,
+            notings: 0,
+            _ministryDept: 0,
+            _roleFwd: 0,
+            _rolePerm: 0,
+            _scopeInbox: 0,
+            _scopeSent: 0,
+            _accessorPerm: 0,
+          },
+        },
+      ];
+    }
 
     // Optimized Single-Roundtrip Aggregation Pipeline with $lookup scoping & $facet
     const [result] = await Document.aggregate([
@@ -581,62 +760,7 @@ export const searchAndListDocuments = async (req, res, next) => {
       {
         $facet: {
           totalCount: [{ $count: 'total' }],
-          paginatedData: [
-            { $sort: sortOptions },
-            { $skip: skip },
-            { $limit: pageSize },
-            {
-              $lookup: {
-                from: 'departments',
-                localField: 'departmentId',
-                foreignField: '_id',
-                as: 'departmentId',
-                pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
-              },
-            },
-            { $unwind: { path: '$departmentId', preserveNullAndEmptyArrays: true } },
-            {
-              $lookup: {
-                from: 'users',
-                localField: 'createdBy',
-                foreignField: '_id',
-                as: 'createdBy',
-                pipeline: [{ $project: { _id: 1, name: 1, email: 1 } }],
-              },
-            },
-            { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
-            {
-              $lookup: {
-                from: 'users',
-                localField: 'currentHolderId',
-                foreignField: '_id',
-                as: 'currentHolderId',
-                pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1 } }],
-              },
-            },
-            { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
-            {
-              $addFields: {
-                fileTitle: '$title',
-                fileSubject: '$subject',
-                filePriority: '$priority',
-                fileDate: '$registrationDate',
-                targetAudience: '$accessControl',
-              },
-            },
-            {
-              $project: {
-                __v: 0,
-                notings: 0,
-                _ministryDept: 0,
-                _roleFwd: 0,
-                _rolePerm: 0,
-                _scopeInbox: 0,
-                _scopeSent: 0,
-                _accessorPerm: 0,
-              },
-            },
-          ],
+          paginatedData: paginatedDataStages,
         },
       },
     ]);
@@ -745,7 +869,7 @@ export const getDocumentById = async (req, res, next) => {
                 localField: 'forwardedBy',
                 foreignField: '_id',
                 as: 'forwardedBy',
-                pipeline: [{ $project: { _id: 1, name: 1, email: 1 } }],
+                pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
               },
             },
             { $unwind: { path: '$forwardedBy', preserveNullAndEmptyArrays: true } },
@@ -778,7 +902,7 @@ export const getDocumentById = async (req, res, next) => {
                 localField: 'createdBy',
                 foreignField: '_id',
                 as: 'createdBy',
-                pipeline: [{ $project: { _id: 1, name: 1, email: 1 } }],
+                pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
               },
             },
             { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
@@ -1165,7 +1289,7 @@ export const listDocumentPermissions = async (req, res, next) => {
                 localField: 'grantedBy',
                 foreignField: '_id',
                 as: 'grantedBy',
-                pipeline: [{ $project: { _id: 1, name: 1, email: 1 } }],
+                pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
               },
             },
             { $unwind: { path: '$grantedBy', preserveNullAndEmptyArrays: true } },
@@ -3636,4 +3760,123 @@ export const getDocumentSendPreview = async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+};
+
+/**
+ * Unified GET /api/documents
+ * Dispatches between archived list, alphabetical index search, and standard list/search.
+ */
+export const getUnifiedDocuments = async (req, res, next) => {
+  const {
+    archived,
+    status,
+    letter,
+    alphabet,
+    createdDate,
+    createdDateFrom,
+    createdDateTo,
+    accessUserName,
+    accessorName,
+    userName,
+  } = req.query;
+
+  if (String(archived).trim().toLowerCase() === 'true' || String(status).trim().toLowerCase() === 'archived') {
+    return await listArchivedDocuments(req, res, next);
+  }
+
+  if (
+    letter ||
+    alphabet ||
+    createdDate ||
+    createdDateFrom ||
+    createdDateTo ||
+    accessUserName ||
+    accessorName ||
+    userName
+  ) {
+    return await searchAndListDocumentsAlphabetical(req, res, next);
+  }
+
+  return await searchAndListDocuments(req, res, next);
+};
+
+/**
+ * Unified GET /api/documents/files/counts
+ * - super_admin (unless ?scope=my): global document file review counts
+ * - ministry_admin / department_admin / employee (or ?scope=my): user/department document counts
+ */
+export const getUnifiedDocumentCounts = async (req, res, next) => {
+  const scope = String(req.query.scope || '').trim().toLowerCase();
+  if (req.user?.role === 'super_admin' && scope !== 'my') {
+    return await getDocumentFileCounts(req, res, next);
+  }
+  return await getMyDocumentCounts(req, res, next);
+};
+
+/**
+ * Unified GET /api/documents/logs
+ * - With ?documentId=<id>: per-document role-scoped audit logs
+ * - Without ?documentId: global audit logs (super_admin / ministry_admin only)
+ */
+export const getUnifiedDocumentLogs = async (req, res, next) => {
+  const { documentId } = req.query;
+  if (documentId !== undefined && String(documentId).trim() !== '') {
+    req.params.id = String(documentId).trim();
+    return await getDocumentLogs(req, res, next);
+  }
+
+  if (!['super_admin', 'ministry_admin'].includes(req.user?.role)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Only Super Admin or Ministry Admin can view global document logs',
+    });
+  }
+
+  return await getAllDocumentLogs(req, res, next);
+};
+
+/**
+ * Unified DELETE /api/documents/:id
+ * Dispatches by ?scope=self|department|permanent or defaults by user role:
+ * - super_admin -> permanentDelete
+ * - department_admin -> departmentDelete
+ * - employee / ministry_admin -> employeeSelfDelete
+ */
+export const deleteDocument = async (req, res, next) => {
+  const role = req.user?.role;
+  const requestedScope = req.query.scope !== undefined ? String(req.query.scope).trim().toLowerCase() : '';
+
+  if (requestedScope && !['self', 'department', 'permanent'].includes(requestedScope)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid scope. Allowed values: 'self', 'department', 'permanent'",
+    });
+  }
+
+  const targetScope =
+    requestedScope ||
+    (role === 'super_admin' ? 'permanent' : role === 'department_admin' ? 'department' : 'self');
+
+  if (targetScope === 'permanent') {
+    if (role !== 'super_admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Strictly Super Admin only: Permanent file deletion requires super_admin role',
+      });
+    }
+    return await permanentDelete(req, res, next);
+  }
+
+  if (role !== 'super_admin' && req.user?.permissions && req.user.permissions.canDeletePartial === false) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Missing canDeletePartial permission',
+    });
+  }
+
+  if (targetScope === 'department') {
+    return await departmentDelete(req, res, next);
+  }
+
+  return await employeeSelfDelete(req, res, next);
 };
