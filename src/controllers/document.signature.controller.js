@@ -26,6 +26,20 @@ export const requestSignature = async (req, res, next) => {
       });
     }
 
+    const existingSignature = await DocumentSignature.findOne({
+      documentId: document._id,
+      userId: req.user.id,
+    })
+      .select('_id')
+      .lean();
+
+    if (existingSignature) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already signed this document',
+      });
+    }
+
     // Capture user's current network IP and Device / User-Agent
     const ipAddress =
       req.headers['x-forwarded-for']?.split(',')[0].trim() ||
