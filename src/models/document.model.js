@@ -231,7 +231,10 @@ documentSchema.virtual('contactDetails', {
 });
 
 // Indexes for fast searching and multi-attribute filtering
-documentSchema.index({ fileNumber: 'text', title: 'text', subject: 'text' });
+documentSchema.index(
+  { fileNumber: 'text', title: 'text', subject: 'text' },
+  { language_override: 'textLanguageOverride' }
+);
 documentSchema.index({ departmentId: 1, priority: 1, accessControl: 1, registrationDate: -1 });
 
 export const Document = mongoose.model('Document', documentSchema);

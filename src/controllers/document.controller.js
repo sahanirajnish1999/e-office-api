@@ -3452,19 +3452,47 @@ export const getAvailableReceiptsForDocument = async (req, res, next) => {
       filter.nature = String(nature).trim().toLowerCase();
     }
     if (search && String(search).trim()) {
-      const regex = new RegExp(String(search).trim(), 'i');
+      const escapedSearch = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escapedSearch, 'i');
       filter.$or = [{ receiptNumber: regex }, { compNo: regex }, { subject: regex }];
     }
 
-    const [total, receipts] = await Promise.all([
-      Receipt.countDocuments(filter),
-      Receipt.find(filter)
-        .select('nature compNo receiptNumber subject diaryDate receivedDate pageNumber status')
-        .sort({ diaryDate: -1, createdAt: -1 })
-        .skip(skip)
-        .limit(pageSize)
-        .lean(),
+    const [result] = await Receipt.aggregate([
+      { $match: filter },
+      {
+        $facet: {
+          metadata: [{ $count: 'total' }],
+          data: [
+            { $sort: { diaryDate: -1, createdAt: -1 } },
+            { $skip: skip },
+            { $limit: pageSize },
+            {
+              $project: {
+                _id: 1,
+                receiptNumber: 1,
+                compNo: 1,
+                nature: 1,
+                subject: {
+                  $let: {
+                    vars: { text: { $ifNull: ['$subject', ''] } },
+                    in: {
+                      $cond: [
+                        { $gt: [{ $strLenCP: '$$text' }, 15] },
+                        { $concat: [{ $substrCP: ['$$text', 0, 15] }, '...'] },
+                        '$$text',
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
     ]);
+
+    const total = result?.metadata?.[0]?.total || 0;
+    const receipts = result?.data || [];
 
     res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data: receipts }));
   } catch (error) {
