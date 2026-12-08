@@ -28,6 +28,39 @@ export const upload = multer({
 });
 
 /**
+ * Create a Multer upload instance restricted to specific MIME types or extensions.
+ * @param {string[]} allowedTypes - Allowed MIME types (e.g. 'image/png') or extensions (e.g. '.pdf')
+ */
+export const createUpload = (allowedTypes = []) => {
+  const normalized = allowedTypes.map((t) => t.toLowerCase());
+
+  const fileFilter = (req, file, cb) => {
+    if (normalized.length === 0) return cb(null, true);
+
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+
+    if (normalized.includes(mime) || normalized.includes(ext)) {
+      return cb(null, true);
+    }
+
+    const err = new Error(
+      `Invalid file type for '${file.fieldname}'. Allowed types: ${allowedTypes.join(', ')}`
+    );
+    err.code = 'INVALID_FILE_TYPE';
+    err.field = file.fieldname;
+    err.allowedTypes = allowedTypes;
+    return cb(err, false);
+  };
+
+  return multer({
+    storage,
+    limits: { fileSize: FILE_SIZE_LIMIT_MB * 1024 * 1024 },
+    fileFilter,
+  });
+};
+
+/**
  * Clean up all files uploaded by Multer for the current request.
  * Safely handles single file (req.file) or multiple files (req.files array or object).
  */
@@ -125,6 +158,13 @@ export const handleMulterError = (err, req, res, next) => {
           error: { code: err.code, field: fieldName },
         });
     }
+  }
+
+  if (err?.code === 'INVALID_FILE_TYPE') {
+    return res.status(400).json({
+      success: false,
+      message: err.message,
+    });
   }
 
   // Non-Multer errors pass through to the global error handler

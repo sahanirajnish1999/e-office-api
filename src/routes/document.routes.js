@@ -71,7 +71,25 @@ import { authenticateToken } from '../middlewares/auth.middleware.js';
 import { authorizeRoles } from '../middlewares/role.middleware.js';
 import { checkDocumentAccess } from '../middlewares/document.access.middleware.js';
 import { checkPermission } from '../middlewares/permission.middleware.js';
-import { upload, handleMulterError, autoCleanupOnError } from '../middlewares/upload.middleware.js';
+import { upload, createUpload, handleMulterError, autoCleanupOnError } from '../middlewares/upload.middleware.js';
+
+const stickyAttachmentUpload = createUpload([
+  '.pdf',
+  '.docx',
+  '.doc',
+  '.odt',
+  '.opendoc',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.ppsx',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.txt',
+]);
 
 const router = Router();
 
@@ -190,7 +208,7 @@ router.post(
   '/:id/stickies',
   checkPermission('canUseStickyNotes'),
   checkDocumentAccess('canView'),
-  upload.single('attachment'),
+  stickyAttachmentUpload.single('attachment'),
   handleMulterError,
   autoCleanupOnError,
   addSticky

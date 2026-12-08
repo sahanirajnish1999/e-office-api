@@ -2406,6 +2406,7 @@ export const addSticky = async (req, res, next) => {
     res.status(201).json({
       success: true,
       message: 'Sticky note added successfully',
+      data: newSticky,
     });
   } catch (error) {
     next(error);
