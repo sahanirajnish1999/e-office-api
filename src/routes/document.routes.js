@@ -36,6 +36,7 @@ import {
   getUnifiedDocumentCounts,
   getUnifiedDocumentLogs,
   deleteDocument,
+  reviewDocument,
 } from '../controllers/document.controller.js';
 import {
   createReplica,
@@ -279,6 +280,7 @@ router.patch(
 );
 
 // 7. Deletions, Retention & Withdrawals
+router.patch('/:id/review', checkDocumentAccess('canView'), reviewDocument);
 router.patch('/:id/withdraw', checkPermission('canWithdrawFile'), checkDocumentAccess('canView'), withdrawFile);
 router.patch('/:id/archive', checkDocumentAccess('canView'), archiveDocument);
 router.delete('/:id/my-access', checkPermission('canDeletePartial'), checkDocumentAccess('canView'), employeeSelfDelete);

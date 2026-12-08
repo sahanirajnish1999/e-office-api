@@ -4127,3 +4127,145 @@ export const updateDocument = async (req, res, next) => {
     next(err);
   }
 };
+
+/**
+ * Review (Approve / Reject) whole document by the receiver
+ * PATCH /api/documents/:id/review
+ */
+export const reviewDocument = async (req, res, next) => {
+  try {
+    const document = req.document;
+    const { status, remarks } = req.body;
+
+    if (!status || !['approved', 'rejected'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Status must be either "approved" or "rejected"',
+      });
+    }
+
+    const cleanRemarks = typeof remarks === 'string' ? remarks.trim() : '';
+    if (status === 'rejected' && !cleanRemarks) {
+      return res.status(400).json({
+        success: false,
+        message: 'remarks is required when status is "rejected"',
+      });
+    }
+    if (cleanRemarks.length > 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'remarks must not exceed 1000 characters',
+      });
+    }
+
+    if (document.status === 'approved') {
+      return res.status(409).json({
+        success: false,
+        message: 'Document has already been approved',
+      });
+    }
+    if (['withdrawn', 'archived'].includes(document.status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot review a document that is ${document.status}`,
+      });
+    }
+
+    const currentUserId = (req.user.id || req.user._id).toString();
+
+    const latestForward = await DocumentForward.findOne({
+      documentId: document._id,
+      status: { $in: ['sent', 'resend', 'receive'] },
+      isDeletedForDept: false,
+    })
+      .sort({ forwardedAt: -1, createdAt: -1 })
+      .select('targetUserId forwardedBy status')
+      .lean();
+
+    const isTargetUser = Boolean(
+      latestForward?.targetUserId &&
+        latestForward.targetUserId.toString() === currentUserId
+    );
+
+    if (!isTargetUser) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the forwarded targetUserId can approve or reject this document',
+      });
+    }
+
+    const now = new Date();
+    const updatedDocument = await Document.findOneAndUpdate(
+      {
+        _id: document._id,
+        status: { $nin: ['approved', 'withdrawn', 'archived'] },
+      },
+      {
+        $set: {
+          status,
+          approvedBy: currentUserId,
+          approvedAt: now,
+          approvalRemarks: cleanRemarks,
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedDocument) {
+      return res.status(409).json({
+        success: false,
+        message: 'Document status could not be updated because it was already finalized',
+      });
+    }
+
+    const reviewerLabel = req.user.name || req.user.email || 'Receiver';
+    await recordDocumentLog({
+      documentId: document._id,
+      fileNumber: document.fileNumber || '',
+      user: req.user,
+      action: status === 'approved' ? 'DOCUMENT_APPROVED' : 'DOCUMENT_REJECTED',
+      details: `Document ${status} by ${reviewerLabel}${cleanRemarks ? ` (Remarks: ${cleanRemarks})` : ''}`,
+      req,
+    });
+
+    if (!isUnmockedOffline(Notification, 'insertMany')) {
+      const notifyTargets = new Set();
+      if (document.createdBy && document.createdBy.toString() !== currentUserId) {
+        notifyTargets.add(document.createdBy.toString());
+      }
+      if (
+        latestForward?.forwardedBy &&
+        latestForward.forwardedBy.toString() !== currentUserId
+      ) {
+        notifyTargets.add(latestForward.forwardedBy.toString());
+      }
+
+      if (notifyTargets.size > 0) {
+        const actionLabel = status === 'approved' ? 'Approved' : 'Rejected';
+        const notifPayloads = Array.from(notifyTargets).map((userId) => ({
+          title: `Document ${actionLabel}: ${document.fileNumber || document.title}`,
+          message: `Document "${document.title}" has been ${status} by ${reviewerLabel}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`,
+          fileReferenceNumber: document.fileNumber || '',
+          fileReferenceId: document._id,
+          priority: toNotificationPriority(document.priority),
+          broadcast: 'specific_user',
+          targetUser: userId,
+          createdBy: currentUserId,
+          classification: 'Workflow Directive',
+          status: 'active',
+        }));
+        await Notification.insertMany(notifPayloads, { ordered: false }).catch((err) => {
+          console.warn('Warning creating document review notifications:', err.message);
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Document ${status} successfully`,
+      data: updatedDocument,
+    });
+  } catch (error) {
+    next(error);
+  }
+};

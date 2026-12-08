@@ -166,8 +166,22 @@ const documentSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['active', 'withdrawn', 'archived'],
+      enum: ['active', 'approved', 'rejected', 'withdrawn', 'archived'],
       default: 'active',
+    },
+    approvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    approvedAt: {
+      type: Date,
+      default: null,
+    },
+    approvalRemarks: {
+      type: String,
+      trim: true,
+      default: '',
     },
 
     // Origin Department Deletion (Hidden for primary department, visible to Super Admin)
