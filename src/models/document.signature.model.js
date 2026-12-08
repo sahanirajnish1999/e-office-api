@@ -51,6 +51,11 @@ const documentSignatureSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    signatureImageUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     otp: {
       type: String,
     },

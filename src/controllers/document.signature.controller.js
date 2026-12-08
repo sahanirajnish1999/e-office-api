@@ -1,7 +1,10 @@
 import { DocumentSignature } from '../models/document.signature.model.js';
 import { Document } from '../models/document.model.js';
+import { Department } from '../models/department.model.js';
+import { Ministry } from '../models/ministry.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { sendSignatureOtpEmail } from '../utils/mail.util.js';
+import { generateSignatureStampPng } from '../utils/signature.image.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
 
 /**
@@ -160,9 +163,35 @@ export const verifySignatureOtp = async (req, res, next) => {
       });
     }
 
-    // Mark verified and set signedAt timestamp
+    // Resolve ministry/department name in at most one lean query for the signature stamp
+    let ministryName = '';
+    if (req.user.departmentId) {
+      const dept = await Department.findById(req.user.departmentId)
+        .populate('ministryId', 'name')
+        .select('name ministryId')
+        .lean();
+      ministryName = dept?.ministryId?.name || dept?.name || '';
+    } else if (req.user.ministryId) {
+      const ministry = await Ministry.findById(req.user.ministryId).select('name').lean();
+      ministryName = ministry?.name || '';
+    }
+
+    const signedAt = new Date();
+    const signatureImageUrl = await generateSignatureStampPng({
+      documentId: signature.documentId,
+      signatureId: signature._id,
+      signerName: req.user.name || req.user.email,
+      designation: req.user.designation || '',
+      employeeId: req.user.employeeId || '',
+      ministryName,
+      signatoryLabel: req.user.isAuthorizedOfficer ? 'Executive Signatory' : 'Authorized Signatory',
+      signedAt,
+    });
+
+    // Mark verified, attach generated PNG stamp, and set signedAt timestamp
     signature.isVerified = true;
-    signature.signedAt = new Date();
+    signature.signedAt = signedAt;
+    signature.signatureImageUrl = signatureImageUrl;
     signature.otp = undefined;
     signature.otpExpiresAt = undefined;
     await signature.save();
