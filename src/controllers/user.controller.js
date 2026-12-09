@@ -330,6 +330,7 @@ export const createDepartmentAdmin = async (req, res, next) => {
       password,
       role: "department_admin",
       departmentId,
+      ministryId: department.ministryId?._id || department.ministryId || null,
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
       designation: designation || "Department Administrator",
