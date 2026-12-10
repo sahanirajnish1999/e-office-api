@@ -1033,7 +1033,8 @@ export const getTargetUserOptions = async (req, res, next) => {
                 _id: 0,
                 userid: "$_id",
                 name: 1,
-                designation: 1,
+                designation: 1
+
               },
             },
           ],

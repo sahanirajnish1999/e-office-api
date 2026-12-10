@@ -141,6 +141,7 @@ export const createReceipt = async (req, res, next) => {
       });
     }
 
+    const userId = req.user.id || req.user._id;
     let forwardTargetUser = null;
     const isGenerateAndSend = String(action || '').trim().toLowerCase() === 'generate_and_send';
     if (isGenerateAndSend) {
@@ -148,6 +149,12 @@ export const createReceipt = async (req, res, next) => {
         return res.status(400).json({
           success: false,
           message: 'A valid targetUserId is required for generate_and_send',
+        });
+      }
+      if (targetUserId.toString() === userId.toString()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cannot forward a receipt to yourself',
         });
       }
       forwardTargetUser = await User.findById(targetUserId);
@@ -174,7 +181,6 @@ export const createReceipt = async (req, res, next) => {
 
     const finalCompNo = String(compNo || '').trim() || (await generateNextCompNo(Receipt));
     const receiptId = new mongoose.Types.ObjectId();
-    const userId = req.user.id || req.user._id;
     const now = new Date();
 
     let fileName = '';
@@ -435,6 +441,7 @@ const getUserScopedReceipts = async (req, res) => {
     filter.status = { $in: ['inbox', 'sent'] };
   } else if (cleanScope === 'created') {
     filter.createdBy = userObjId;
+    filter.status = 'created';
   }
 
   // 3. Apply role-based organizational visibility when not restricted solely to created/sent
@@ -461,7 +468,7 @@ const getUserScopedReceipts = async (req, res) => {
   const needMovementLookup =
     cleanScope === 'inbox' || cleanScope === 'sent' || req.user.role === 'employee';
 
-  // 5. Lookup movement records involving this user to determine inbox/sent/CC visibility
+  // 5. Lookup active (non-recalled) movement records involving this user to determine inbox/sent/CC visibility
   if (needMovementLookup) {
     pipeline.push({
       $lookup: {
@@ -471,6 +478,7 @@ const getUserScopedReceipts = async (req, res) => {
           {
             $match: {
               $expr: { $eq: ['$receiptId', '$$receiptId'] },
+              status: { $ne: 'recalled' },
               $or: [
                 { toUserId: userObjId },
                 { fromUserId: userObjId },
@@ -511,6 +519,7 @@ const getUserScopedReceipts = async (req, res) => {
         { createdBy: userObjId },
         { currentHolderId: userObjId },
         { '_userMovs.isCc': true },
+        { '_userMovs.isFrom': true },
       ],
     });
   }
@@ -918,6 +927,69 @@ export const forwardReceipt = async (req, res, next) => {
     }
 
     const userId = req.user.id || req.user._id;
+    const userObjId = toObjId(userId);
+    if (targetUserId.toString() === userId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot forward a receipt to yourself',
+      });
+    }
+
+    const holderId = receipt.currentHolderId?.toString();
+    const creatorId = receipt.createdBy?.toString();
+    const isCurrentHolder =
+      holderId === userId.toString() ||
+      (!holderId && receipt.status === 'created' && creatorId === userId.toString());
+
+    if (!isCurrentHolder) {
+      const priorSent = !isUnmockedOffline(ReceiptMovement, 'findOne')
+        ? await ReceiptMovement.findOne({
+            receiptId: receipt._id,
+            fromUserId: userObjId,
+            status: { $ne: 'recalled' },
+          }).select('_id')
+        : null;
+
+      if (priorSent || creatorId === userId.toString()) {
+        return res.status(400).json({
+          success: false,
+          message:
+            'Receipt has already been forwarded and is currently with another officer. You cannot send it again until it is returned or recalled.',
+        });
+      }
+      return res.status(403).json({
+        success: false,
+        message: 'Only the current holder of this receipt can forward it',
+      });
+    }
+
+    const nextStatus = receipt.status === 'attached' ? 'attached' : 'sent';
+    const updatedReceipt = !isUnmockedOffline(Receipt, 'findOneAndUpdate')
+      ? await Receipt.findOneAndUpdate(
+          {
+            _id: receipt._id,
+            status: { $ne: 'closed' },
+            $or: [
+              { currentHolderId: userObjId },
+              { currentHolderId: null, status: 'created', createdBy: userObjId },
+            ],
+          },
+          { $set: { currentHolderId: targetUser._id, status: nextStatus } },
+          { new: true }
+        )
+      : (() => {
+          receipt.currentHolderId = targetUser._id;
+          receipt.status = nextStatus;
+          return receipt;
+        })();
+
+    if (!updatedReceipt) {
+      return res.status(409).json({
+        success: false,
+        message: 'Receipt was already forwarded or closed by another request',
+      });
+    }
+
     const now = new Date();
     const cleanAction = String(action || '').trim();
     const parsedNotifyThrough = {
@@ -941,12 +1013,6 @@ export const forwardReceipt = async (req, res, next) => {
         sentAt: now,
       });
     }
-
-    receipt.currentHolderId = targetUser._id;
-    if (receipt.status !== 'attached') {
-      receipt.status = 'sent';
-    }
-    await receipt.save();
 
     const notifPriority = toNotificationPriority(chosenPriority);
     const senderName = req.user.name || req.user.email;
@@ -982,7 +1048,7 @@ export const forwardReceipt = async (req, res, next) => {
       console.warn('Warning creating receipt forward notifications:', err.message)
     );
 
-    const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
+    const responseData = updatedReceipt.toObject ? updatedReceipt.toObject() : { ...updatedReceipt };
     if (movement) {
       responseData.movement = movement;
     }
@@ -1277,7 +1343,20 @@ export const recallReceiptForward = async (req, res, next) => {
 
     receipt.currentHolderId = movement.fromUserId;
     if (receipt.status !== 'attached') {
-      receipt.status = 'created';
+      let hasPriorMovement = false;
+      if (!isUnmockedOffline(ReceiptMovement, 'findOne') && movement.sentAt) {
+        const priorMovement = await ReceiptMovement.findOne({
+          receiptId: receipt._id,
+          _id: { $ne: movement._id },
+          toUserId: movement.fromUserId,
+          status: { $ne: 'recalled' },
+          sentAt: { $lte: movement.sentAt },
+        }).select('_id');
+        hasPriorMovement = Boolean(priorMovement);
+      } else if (receipt.createdBy?.toString() !== movement.fromUserId?.toString()) {
+        hasPriorMovement = true;
+      }
+      receipt.status = hasPriorMovement ? 'inbox' : 'created';
     }
     await receipt.save();
 
