@@ -195,6 +195,7 @@ export const createEmployee = async (req, res, next) => {
       password,
       role: "employee",
       departmentId: targetDeptId,
+      ministryId: dept.ministryId?._id || dept.ministryId || null,
       employeeId: finalEmployeeId,
       phone: normalizedPhone,
       designation: designation || "Staff Employee",

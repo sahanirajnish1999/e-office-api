@@ -238,6 +238,7 @@ export const buildDocumentScopePipelineStages = ({
   includeCurrentHolder = false,
   includeCreatedByForDeptAdmin = false,
   employeeForwardAllAccess = false,
+  employeeOwnScopeOnly = false,
 }) => {
   const toObjId = (val) =>
     val && mongoose.Types.ObjectId.isValid(val) ? new mongoose.Types.ObjectId(val) : val;
@@ -304,6 +305,69 @@ export const buildDocumentScopePipelineStages = ({
             { departmentId: targetDeptObjId, isDeletedForOriginDept: false },
             { '_roleFwd.0': { $exists: true } },
             ...(includeCreatedByForDeptAdmin ? [{ createdBy: userObjId }] : []),
+          ],
+        },
+      }
+    );
+  } else if (employeeOwnScopeOnly) {
+    // Employee own-scope only: created by user, inbox (sent/received by user), or sent by user
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                isDeletedForDept: false,
+                $or: [
+                  {
+                    status: { $in: ['sent', 'resend'] },
+                    targetUserId: userObjId,
+                  },
+                  {
+                    status: 'receive',
+                    $or: [{ receivedBy: userObjId }, { targetUserId: userObjId }],
+                  },
+                  {
+                    forwardedBy: userObjId,
+                    status: { $in: ['sent', 'resend', 'receive'] },
+                  },
+                ],
+              },
+            },
+            {
+              $project: {
+                _id: 1,
+                status: 1,
+                forwardedBy: 1,
+              },
+            },
+          ],
+          as: '_ownFwds',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { createdBy: userObjId },
+            {
+              _ownFwds: {
+                $elemMatch: { status: { $in: ['sent', 'resend'] } },
+              },
+            },
+            {
+              currentHolderId: userObjId,
+              _ownFwds: {
+                $elemMatch: { status: 'receive' },
+              },
+            },
+            {
+              _ownFwds: {
+                $elemMatch: { forwardedBy: userObjId },
+              },
+            },
           ],
         },
       }

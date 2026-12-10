@@ -500,13 +500,6 @@ export const searchAndListDocuments = async (req, res, next) => {
       });
     }
 
-    if (!cleanScope && req.user?.role !== 'super_admin' && req.user?.role !== 'ministry_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: Only Super Admin or Ministry Admin has permission to search and list documents',
-      });
-    }
-
     const query = {};
 
     // 1. Base status & scalar filters
@@ -563,6 +556,7 @@ export const searchAndListDocuments = async (req, res, next) => {
       accessorId,
       includeMinistryAdmin: true,
       includeCurrentHolder: true,
+      employeeOwnScopeOnly: true,
     });
 
     // Sorting
