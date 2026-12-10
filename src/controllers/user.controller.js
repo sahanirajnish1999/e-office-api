@@ -788,6 +788,19 @@ export const listUsers = async (req, res, next) => {
       } else {
         query.departmentId = { $in: ministryDeptIds };
       }
+    } else if (req.user?.role === "department_admin") {
+      if (
+        !req.user.departmentId ||
+        (departmentId &&
+          departmentId.toString() !== req.user.departmentId.toString())
+      ) {
+        return res
+          .status(200)
+          .json(
+            formatPaginatedResponse({ total: 0, page, pageSize, data: [] }),
+          );
+      }
+      query.departmentId = req.user.departmentId;
     } else if (departmentId && mongoose.Types.ObjectId.isValid(departmentId)) {
       query.departmentId = departmentId;
     }

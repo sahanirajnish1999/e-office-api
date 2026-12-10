@@ -39,6 +39,6 @@ router.get('/dashboard-summary', getUserDashboardSummary);
 router.get('/target-user-options', getTargetUserOptions);
 router.post('/last-active', updateLastActiveTime);
 router.get('/counts', authorizeRoles('super_admin', 'ministry_admin'), getUserCounts);
-router.get('/', authorizeRoles('super_admin', 'ministry_admin'), listUsers);
+router.get('/', authorizeRoles('super_admin', 'ministry_admin', 'department_admin'), listUsers);
 
 export default router;
