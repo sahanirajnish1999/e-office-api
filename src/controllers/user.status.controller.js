@@ -459,6 +459,11 @@ const verifyTargetUserScope = async (requestingUser, targetUserId) => {
     return { errorStatus: 404, errorMessage: 'User not found' };
   }
 
+  const requestingUserId = requestingUser.id || requestingUser._id;
+  if (requestingUserId && targetUser._id.toString() === requestingUserId.toString()) {
+    return { targetUser };
+  }
+
   if (requestingUser.role === 'department_admin') {
     if (!requestingUser.departmentId) {
       return { errorStatus: 403, errorMessage: 'Department admin has no assigned department' };
