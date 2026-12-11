@@ -766,9 +766,9 @@ const getSingleReceiptDetails = async (req, res, receiptId, { includeDetailField
         ),
         !isUnmockedOffline(Receipt, 'updateOne')
           ? Receipt.updateOne(
-              { _id: receipt._id, status: 'sent' },
-              { $set: { status: 'inbox' } }
-            )
+            { _id: receipt._id, status: 'sent' },
+            { $set: { status: 'inbox' } }
+          )
           : Promise.resolve(),
       ]);
     }
@@ -944,10 +944,10 @@ export const forwardReceipt = async (req, res, next) => {
     if (!isCurrentHolder) {
       const priorSent = !isUnmockedOffline(ReceiptMovement, 'findOne')
         ? await ReceiptMovement.findOne({
-            receiptId: receipt._id,
-            fromUserId: userObjId,
-            status: { $ne: 'recalled' },
-          }).select('_id')
+          receiptId: receipt._id,
+          fromUserId: userObjId,
+          status: { $ne: 'recalled' },
+        }).select('_id')
         : null;
 
       if (priorSent || creatorId === userId.toString()) {
@@ -966,22 +966,22 @@ export const forwardReceipt = async (req, res, next) => {
     const nextStatus = receipt.status === 'attached' ? 'attached' : 'sent';
     const updatedReceipt = !isUnmockedOffline(Receipt, 'findOneAndUpdate')
       ? await Receipt.findOneAndUpdate(
-          {
-            _id: receipt._id,
-            status: { $ne: 'closed' },
-            $or: [
-              { currentHolderId: userObjId },
-              { currentHolderId: null, status: 'created', createdBy: userObjId },
-            ],
-          },
-          { $set: { currentHolderId: targetUser._id, status: nextStatus } },
-          { new: true }
-        )
+        {
+          _id: receipt._id,
+          status: { $ne: 'closed' },
+          $or: [
+            { currentHolderId: userObjId },
+            { currentHolderId: null, status: 'created', createdBy: userObjId },
+          ],
+        },
+        { $set: { currentHolderId: targetUser._id, status: nextStatus } },
+        { new: true }
+      )
       : (() => {
-          receipt.currentHolderId = targetUser._id;
-          receipt.status = nextStatus;
-          return receipt;
-        })();
+        receipt.currentHolderId = targetUser._id;
+        receipt.status = nextStatus;
+        return receipt;
+      })();
 
     if (!updatedReceipt) {
       return res.status(409).json({
@@ -1236,6 +1236,10 @@ export const closeReceipt = async (req, res, next) => {
     const receipt = await Receipt.findById(id);
     if (!receipt) {
       return res.status(404).json({ success: false, message: 'Receipt not found' });
+    }
+
+    if (receipt.status === 'closed') {
+      return res.status(400).json({ success: false, message: 'Receipt is already closed' });
     }
 
     receipt.status = 'closed';

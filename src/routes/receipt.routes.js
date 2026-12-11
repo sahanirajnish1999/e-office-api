@@ -24,6 +24,6 @@ router.post('/:id/forward/:movementId/recall', recallReceiptForward);
 router.get('/:id/movements', getReceiptMovements);
 router.get('/:id', getReceiptById);
 router.post('/:id/create-file', createFileFromReceipt);
-router.patch('/:id/close', closeReceipt);
+router.post('/:id/close', closeReceipt);
 
 export default router;
