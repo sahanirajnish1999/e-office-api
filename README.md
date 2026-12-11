@@ -191,7 +191,7 @@ ORG_LOGO_URL=
 | `GET` | `/api/documents/files/counts` | Super Admin / Ministry Admin | Aggregate `DocumentFile` counts |
 | `GET` | `/api/documents/dashboard-summary` | Authenticated | Combined document, approval, and notification dashboard counts |
 | `GET` | `/api/documents/archived` (or `/preserved`) | `canViewMyFiles` | Paginated archived/preserved documents |
-| `GET` | `/api/documents/logs` | Super Admin / Ministry Admin | Global document audit logs |
+| `GET` | `/api/documents/logs` | Authenticated (Role-scoped) | Global / per-document audit logs (Super / Ministry / Dept / Employee scoped) |
 | `GET` | `/api/documents/:id` | `canViewMyFiles` + `canView` | Full document details, linked `DocumentContact`, files, forwards, remarks, stickies, replicas |
 | `PUT` | `/api/documents/:id/contact` | `canViewMyFiles` + `canView` | Create or update `DocumentContact` (`documentId`-linked) |
 | `PATCH` / `GET` / `POST` / `DELETE` | `/api/documents/:id/permissions*` | Super / Ministry / Dept Admin | Update audience, list paginated permissions, bulk grant, or revoke access |

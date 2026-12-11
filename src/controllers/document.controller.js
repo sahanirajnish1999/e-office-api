@@ -2816,8 +2816,86 @@ export const permanentDelete = async (req, res, next) => {
 };
 
 /**
+ * Build role-based $match filter for DocumentLog queries.
+ * - super_admin: unrestricted
+ * - ministry_admin: scoped to departments in req.user.ministryId
+ * - department_admin: scoped to req.user.departmentId
+ * - employee: scoped to req.user._id
+ */
+const buildDocumentLogRoleMatch = async (user, requestedDepartmentId = null, requestedUserId = null) => {
+  const role = user?.role;
+
+  if (role === 'super_admin') {
+    return { empty: false, match: {} };
+  }
+
+  if (role === 'ministry_admin') {
+    const ministryId = user?.ministryId?.toString();
+    if (!ministryId || !mongoose.Types.ObjectId.isValid(ministryId)) {
+      return { empty: true, match: null };
+    }
+
+    const ministryDeptIds = await Department.find({
+      ministryId: new mongoose.Types.ObjectId(ministryId),
+    }).distinct('_id');
+
+    if (ministryDeptIds.length === 0) {
+      return { empty: true, match: null };
+    }
+
+    if (requestedDepartmentId && mongoose.Types.ObjectId.isValid(requestedDepartmentId)) {
+      const isInMinistry = ministryDeptIds.some(
+        (id) => id.toString() === String(requestedDepartmentId)
+      );
+      if (!isInMinistry) {
+        return { empty: true, match: null };
+      }
+      return {
+        empty: false,
+        match: { departmentId: new mongoose.Types.ObjectId(requestedDepartmentId) },
+      };
+    }
+
+    return { empty: false, match: { departmentId: { $in: ministryDeptIds } } };
+  }
+
+  if (role === 'department_admin') {
+    const deptId = user?.departmentId?.toString();
+    if (!deptId || !mongoose.Types.ObjectId.isValid(deptId)) {
+      return { empty: true, match: null };
+    }
+
+    if (
+      requestedDepartmentId &&
+      mongoose.Types.ObjectId.isValid(requestedDepartmentId) &&
+      String(requestedDepartmentId) !== deptId
+    ) {
+      return { empty: true, match: null };
+    }
+
+    return { empty: false, match: { departmentId: new mongoose.Types.ObjectId(deptId) } };
+  }
+
+  const selfId = (user?.id || user?._id)?.toString();
+  if (!selfId || !mongoose.Types.ObjectId.isValid(selfId)) {
+    return { empty: true, match: null };
+  }
+
+  if (
+    requestedUserId &&
+    mongoose.Types.ObjectId.isValid(requestedUserId) &&
+    String(requestedUserId) !== selfId
+  ) {
+    return { empty: true, match: null };
+  }
+
+  return { empty: false, match: { userId: new mongoose.Types.ObjectId(selfId) } };
+};
+
+/**
  * 18. Get Document Activity Logs (Role-Based Aggregation Pipeline)
  * - super_admin: views all logs for the file
+ * - ministry_admin: views logs for the file within their ministry's departments
  * - department_admin: views only logs created by users of their department
  * - employee: views only their own logs
  */
@@ -2833,53 +2911,26 @@ export const getDocumentLogs = async (req, res, next) => {
       });
     }
 
-    const pipeline = [];
-
-    // Stage 1: Match the specific document/file
-    pipeline.push({
-      $match: { fileId: new mongoose.Types.ObjectId(id) },
-    });
-
-    // Stage 2: Role-based isolation
-    if (req.user.role === 'employee') {
-      // Employees ONLY see logs performed by themselves
-      pipeline.push({
-        $match: { userId: new mongoose.Types.ObjectId(req.user.id || req.user._id) },
-      });
-    } else if (req.user.role === 'department_admin') {
-      // Department Admins ONLY see logs by users in their own department
-      const deptId = req.user.departmentId?.toString();
-      if (!deptId) {
-        return res.status(200).json(
-          formatPaginatedResponse({
-            total: 0,
-            page,
-            pageSize,
-            data: [],
-          })
-        );
-      }
-
-      pipeline.push(
-        {
-          $lookup: {
-            from: 'users',
-            localField: 'userId',
-            foreignField: '_id',
-            as: 'userDetails',
-          },
-        },
-        {
-          $unwind: '$userDetails',
-        },
-        {
-          $match: {
-            'userDetails.departmentId': new mongoose.Types.ObjectId(deptId),
-          },
-        }
+    const roleScope = await buildDocumentLogRoleMatch(req.user);
+    if (roleScope.empty) {
+      return res.status(200).json(
+        formatPaginatedResponse({
+          total: 0,
+          page,
+          pageSize,
+          data: [],
+        })
       );
     }
-    // Super Admin: Bypasses user filtering completely — sees ALL logs
+
+    const pipeline = [
+      {
+        $match: {
+          fileId: new mongoose.Types.ObjectId(id),
+          ...roleScope.match,
+        },
+      },
+    ];
 
     // Stage 3: Facet for single-query pagination + field projection (_id -> id)
     pipeline.push({
@@ -2981,6 +3032,25 @@ export const getAllDocumentLogs = async (req, res, next) => {
     if (departmentName && departmentName.trim()) {
       query.departmentName = new RegExp(departmentName.trim(), 'i');
     }
+
+    // 3. Role-based isolation (applied after optional query filters so scope cannot be bypassed)
+    const roleScope = await buildDocumentLogRoleMatch(req.user, departmentId, targetUserId);
+    if (roleScope.empty) {
+      const appliedRangeEarly = (timeRange || '').toLowerCase();
+      const sortParamEarly = (sort || sortBy || '').toLowerCase();
+      const sortOrderEarly = sortParamEarly === 'oldest' || sortParamEarly === 'asc' ? 1 : -1;
+      return res.status(200).json({
+        ...formatPaginatedResponse({
+          total: 0,
+          page,
+          pageSize,
+          data: [],
+        }),
+        timeRangeApplied: appliedRangeEarly || 'all_time',
+        sortOrder: sortOrderEarly === 1 ? 'oldest' : 'newest',
+      });
+    }
+    Object.assign(query, roleScope.match);
 
     // 3. File Number & Action filters
     if (fileNumber && fileNumber.trim()) {
@@ -3839,20 +3909,13 @@ export const getUnifiedDocumentCounts = async (req, res, next) => {
 /**
  * Unified GET /api/documents/logs
  * - With ?documentId=<id>: per-document role-scoped audit logs
- * - Without ?documentId: global audit logs (super_admin / ministry_admin only)
+ * - Without ?documentId: role-scoped audit logs (super_admin: global, ministry_admin: ministry, department_admin: department, employee: own)
  */
 export const getUnifiedDocumentLogs = async (req, res, next) => {
   const { documentId } = req.query;
   if (documentId !== undefined && String(documentId).trim() !== '') {
     req.params.id = String(documentId).trim();
     return await getDocumentLogs(req, res, next);
-  }
-
-  if (!['super_admin', 'ministry_admin'].includes(req.user?.role)) {
-    return res.status(403).json({
-      success: false,
-      message: 'Forbidden: Only Super Admin or Ministry Admin can view global document logs',
-    });
   }
 
   return await getAllDocumentLogs(req, res, next);
