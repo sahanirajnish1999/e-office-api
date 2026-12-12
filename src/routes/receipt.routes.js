@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createReceipt,
   getReceipts,
+  getForwardableReceiptOptions,
   getReceiptById,
   forwardReceipt,
   recallReceiptForward,
@@ -19,6 +20,7 @@ router.use(authenticateToken);
 router.post('/', upload.single('file'), handleMulterError, autoCleanupOnError, createReceipt);
 // Unified GET endpoint: supports ?receiptId=<id>, ?isAdmin=true, or ?scope=inbox|created|sent
 router.get('/', getReceipts);
+router.get('/forward-options', getForwardableReceiptOptions);
 router.post('/:id/forward', forwardReceipt);
 router.post('/:id/forward/:movementId/recall', recallReceiptForward);
 router.get('/:id/movements', getReceiptMovements);

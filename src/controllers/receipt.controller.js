@@ -862,6 +862,71 @@ export const getReceipts = async (req, res, next) => {
 };
 
 /**
+ * GET /api/receipts/forward-options
+ * Lightweight paginated list of receipts available for the authenticated user to forward.
+ * Includes inbox receipts held by the user, unforwarded created receipts, and receipts
+ * recalled by the user; excludes forwarded, CC-only, attached, and closed receipts.
+ */
+export const getForwardableReceiptOptions = async (req, res, next) => {
+  try {
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+    const { search, q } = req.query;
+    const userId = req.user.id || req.user._id;
+    const userObjId = toObjId(userId);
+
+    const matchStage = {
+      status: { $in: ['created', 'inbox', 'sent'] },
+      $or: [
+        { currentHolderId: userObjId },
+        { currentHolderId: null, status: 'created', createdBy: userObjId },
+      ],
+    };
+
+    const searchText = String(search || q || '').trim();
+    if (searchText) {
+      const escaped = searchText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      matchStage.$and = [{ $or: [{ receiptNumber: regex }, { subject: regex }] }];
+    }
+
+    const [result] = await Receipt.aggregate([
+      { $match: matchStage },
+      { $sort: { diaryDate: -1, createdAt: -1 } },
+      {
+        $facet: {
+          metadata: [{ $count: 'total' }],
+          data: [
+            { $skip: skip },
+            { $limit: pageSize },
+            {
+              $project: {
+                _id: 1,
+                receiptNumber: 1,
+                subject: 1,
+              },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const total = result?.metadata?.[0]?.total || 0;
+    const data = result?.data || [];
+
+    return res.status(200).json(
+      formatPaginatedResponse({
+        total,
+        page,
+        pageSize,
+        data,
+      })
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * POST /api/receipts/:id/forward
  */
 export const forwardReceipt = async (req, res, next) => {
@@ -1407,6 +1472,7 @@ export const recallReceiptForward = async (req, res, next) => {
 export default {
   createReceipt,
   getReceipts,
+  getForwardableReceiptOptions,
   forwardReceipt,
   recallReceiptForward,
   getReceiptMovements,
