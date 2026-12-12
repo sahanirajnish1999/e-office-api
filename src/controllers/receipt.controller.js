@@ -1307,6 +1307,20 @@ export const closeReceipt = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Receipt is already closed' });
     }
 
+    const userId = req.user.id || req.user._id;
+    const holderId = receipt.currentHolderId?.toString();
+    const creatorId = receipt.createdBy?.toString();
+    const isCurrentHolder =
+      holderId === userId.toString() ||
+      (!holderId && receipt.status === 'created' && creatorId === userId.toString());
+
+    if (!isCurrentHolder) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the current holder of this receipt can close it',
+      });
+    }
+
     receipt.status = 'closed';
     if (remarks) {
       receipt.remarks = String(remarks).trim();
