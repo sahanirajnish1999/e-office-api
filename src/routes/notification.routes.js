@@ -38,7 +38,7 @@ router.patch('/:id/read', checkPermission('canViewNotifications'), markAsRead);
 // 8. Update notification (Super Admin can edit any; other users can edit own self notifications)
 router.patch('/:id', checkPermission('canManageReminders'), updateNotification);
 
-// 9. Delete / dismiss notification (Super Admin can delete any; other users can delete own self notifications)
-router.delete('/:id', checkPermission('canManageReminders'), deleteNotification);
+// 9. Delete notification (Sender, Receiver, or Super Admin)
+router.delete('/:id', checkPermission('canViewNotifications'), deleteNotification);
 
 export default router;

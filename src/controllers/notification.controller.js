@@ -1,10 +1,51 @@
 import mongoose from 'mongoose';
 import { Notification } from '../models/notification.model.js';
 import { NotificationRead } from '../models/notification.read.model.js';
+import { NotificationDelete } from '../models/notification.delete.model.js';
 import { Document } from '../models/document.model.js';
 import { User } from '../models/user.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
+
+const toObjectId = (rawId) =>
+  isValidObjectId(rawId) ? new mongoose.Types.ObjectId(rawId) : rawId;
+
+/**
+ * Excludes notifications individually deleted by the current user via NotificationDelete
+ * without embedding unbounded user-ID arrays on the Notification document.
+ */
+const buildExcludeDeletedStages = (userId) => [
+  {
+    $lookup: {
+      from: 'notificationdeletes',
+      let: { notifId: '$_id' },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ['$notificationId', '$$notifId'] },
+                { $eq: ['$userId', userId] },
+              ],
+            },
+          },
+        },
+        { $limit: 1 },
+        { $project: { _id: 1 } },
+      ],
+      as: '_userDeleted',
+    },
+  },
+  { $match: { '_userDeleted.0': { $exists: false } } },
+];
+
+const hardDeleteNotification = async (notificationId) => {
+  await Promise.all([
+    Notification.findByIdAndDelete(notificationId),
+    NotificationRead.deleteMany({ notificationId }),
+    NotificationDelete.deleteMany({ notificationId }),
+  ]);
+};
 
 /**
  * 1. Specific Counts API for Notifications & Broadcast Desk (Super Admin Only)
@@ -40,6 +81,7 @@ export const getNotificationCounts = async (req, res, next) => {
           $or: userAccessConditions,
         },
       },
+      ...buildExcludeDeletedStages(userId),
       {
         $facet: {
           total: [{ $count: 'count' }],
@@ -213,7 +255,10 @@ export const listNotifications = async (req, res, next) => {
       },
     ];
 
-    const pipeline = [{ $match: matchConditions }];
+    const pipeline = [
+      { $match: matchConditions },
+      ...buildExcludeDeletedStages(userId),
+    ];
 
     // Compute isRead before $facet only when filtering by isRead; otherwise paginate first to minimize lookup work
     const hasReadFilter = isRead === 'true' || isRead === 'false';
@@ -437,8 +482,10 @@ export const getNotificationById = async (req, res, next) => {
 
     const currentUserId = (req.user.id || req.user._id)?.toString();
     const isSuperAdmin = req.user.role === 'super_admin';
-    const isCreator = notification.createdBy?._id?.toString() === currentUserId;
-    const isTarget = notification.targetUser?._id?.toString() === currentUserId;
+    const isCreator =
+      (notification.createdBy?._id || notification.createdBy)?.toString() === currentUserId;
+    const isTarget =
+      (notification.targetUser?._id || notification.targetUser)?.toString() === currentUserId;
     const isGlobal = notification.broadcast === 'global';
 
     if (!isSuperAdmin && !isCreator && !isTarget && !isGlobal) {
@@ -448,13 +495,21 @@ export const getNotificationById = async (req, res, next) => {
       });
     }
 
-    const userId = req.user.id || req.user._id;
-    const readReceipt = await NotificationRead.findOne({
-      notificationId: id,
-      userId,
-    });
+    const userId = toObjectId(req.user.id || req.user._id);
+    const [readReceipt, deleteMarker] = await Promise.all([
+      NotificationRead.findOne({ notificationId: id, userId }),
+      NotificationDelete.findOne({ notificationId: id, userId }).select('_id').lean(),
+    ]);
 
-    const notifObj = notification.toJSON();
+    if (deleteMarker) {
+      return res.status(404).json({
+        success: false,
+        message: 'Notification not found',
+      });
+    }
+
+    const notifObj =
+      typeof notification.toJSON === 'function' ? notification.toJSON() : { ...notification };
     notifObj.isRead = !!readReceipt;
     if (readReceipt) {
       notifObj.readAt = readReceipt.readAt;
@@ -484,15 +539,17 @@ export const markAsRead = async (req, res, next) => {
       });
     }
 
-    const notification = await Notification.findById(id);
-    if (!notification) {
+    const userId = toObjectId(req.user.id || req.user._id);
+    const [notification, deleteMarker] = await Promise.all([
+      Notification.findById(id).select('_id').lean(),
+      NotificationDelete.findOne({ notificationId: id, userId }).select('_id').lean(),
+    ]);
+    if (!notification || deleteMarker) {
       return res.status(404).json({
         success: false,
         message: 'Notification not found',
       });
     }
-
-    const userId = req.user.id || req.user._id;
 
     // Insert read receipt if not already recorded
     const existingReceipt = await NotificationRead.findOneAndUpdate(
@@ -530,7 +587,7 @@ export const markAllAsRead = async (req, res, next) => {
     const rawUserId = req.user.id || req.user._id;
     const userId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : rawUserId;
 
-    // Single-roundtrip aggregation finding active accessible notifications not yet read by this user
+    // Single-roundtrip aggregation finding active accessible notifications not deleted or read by this user
     const unreadNotifications = await Notification.aggregate([
       {
         $match: {
@@ -543,6 +600,7 @@ export const markAllAsRead = async (req, res, next) => {
           ],
         },
       },
+      ...buildExcludeDeletedStages(userId),
       {
         $lookup: {
           from: 'notificationreads',
@@ -671,9 +729,12 @@ export const updateNotification = async (req, res, next) => {
 };
 
 /**
- * 9. Delete / Dismiss Notification
- * Super Admin can delete any notification.
- * Other users can ONLY delete their own self-created notifications.
+ * 9. Delete Notification
+ * - `self`: Creator (or Super Admin) permanently deletes the notification.
+ * - `specific_user`: Both sender (`createdBy`) and receiver (`targetUser`) can delete for themselves;
+ *   when all participants have deleted it, the notification and receipts are permanently cleaned up.
+ * - `global`: Any receiving user or sender can delete for themselves via NotificationDelete.
+ * - `super_admin`: Can permanently delete any notification with `?permanent=true` (or when moderating a notification they neither sent nor received).
  * DELETE /api/notifications/:id
  */
 export const deleteNotification = async (req, res, next) => {
@@ -687,7 +748,9 @@ export const deleteNotification = async (req, res, next) => {
       });
     }
 
-    const notification = await Notification.findById(id);
+    const notification = await Notification.findById(id)
+      .select('_id broadcast createdBy targetUser')
+      .lean();
     if (!notification) {
       return res.status(404).json({
         success: false,
@@ -695,22 +758,60 @@ export const deleteNotification = async (req, res, next) => {
       });
     }
 
-    const currentUserId = (req.user.id || req.user._id)?.toString();
+    const rawUserId = req.user.id || req.user._id;
+    const userId = toObjectId(rawUserId);
+    const currentUserId = rawUserId?.toString();
     const isSuperAdmin = req.user.role === 'super_admin';
-    const isCreator = notification.createdBy?.toString() === currentUserId;
-    const isSelfNotification = notification.broadcast === 'self';
+    const isSender = notification.createdBy?.toString() === currentUserId;
+    const isReceiver =
+      (notification.broadcast === 'specific_user' &&
+        notification.targetUser?.toString() === currentUserId) ||
+      notification.broadcast === 'global' ||
+      (notification.broadcast === 'self' && isSender);
 
-    if (!isSuperAdmin) {
-      if (!isCreator || !isSelfNotification) {
-        return res.status(403).json({
-          success: false,
-          message: 'Only Super Admin can delete all notifications. Other users can only delete their own self notifications.',
-        });
-      }
+    if (!isSuperAdmin && !isSender && !isReceiver) {
+      return res.status(403).json({
+        success: false,
+        message: 'You do not have permission to delete this notification',
+      });
     }
 
-    await Notification.findByIdAndDelete(id);
-    await NotificationRead.deleteMany({ notificationId: id });
+    const shouldHardDelete =
+      notification.broadcast === 'self' ||
+      (isSuperAdmin && (req.query.permanent === 'true' || (!isSender && !isReceiver)));
+
+    if (shouldHardDelete) {
+      await hardDeleteNotification(id);
+      return res.status(200).json({
+        success: true,
+        message: 'Notification deleted successfully',
+      });
+    }
+
+    await NotificationDelete.findOneAndUpdate(
+      { notificationId: id, userId },
+      { $setOnInsert: { notificationId: id, userId, deletedAt: new Date() } },
+      { upsert: true, new: false }
+    );
+
+    // Clean up specific_user notification once every participant (sender & receiver) has deleted it
+    if (notification.broadcast === 'specific_user') {
+      const participantIds = [
+        ...new Set(
+          [notification.createdBy?.toString(), notification.targetUser?.toString()].filter(Boolean)
+        ),
+      ].map(toObjectId);
+
+      if (participantIds.length > 0) {
+        const deletedCount = await NotificationDelete.countDocuments({
+          notificationId: id,
+          userId: { $in: participantIds },
+        });
+        if (deletedCount >= participantIds.length) {
+          await hardDeleteNotification(id);
+        }
+      }
+    }
 
     res.status(200).json({
       success: true,
