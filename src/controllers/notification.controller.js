@@ -77,21 +77,19 @@ export const getNotificationCounts = async (req, res, next) => {
   }
 };
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /**
- * 2. Administrative Paginated List Notifications (Super Admin Only)
+ * 2. Role-Based Paginated Notifications Feed (All Authenticated Users - Own Feed Only)
+ * Every role (including super_admin) sees only own notifications: global, own self, and specific_user targeted to them.
+ * Super Admin can filter status (active | dismissed | archived | all); other roles see active notifications only.
  * GET /api/notifications
  */
 export const listNotifications = async (req, res, next) => {
   try {
-    if (req.user?.role !== 'super_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Only Super Admin has permission to access the administrative notifications list desk',
-      });
-    }
-
     const rawUserId = req.user.id || req.user._id;
     const userId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : rawUserId;
+    const isSuperAdmin = req.user?.role === 'super_admin';
 
     const {
       broadcast,
@@ -104,10 +102,20 @@ export const listNotifications = async (req, res, next) => {
       dateTo,
     } = req.query;
 
-    const matchConditions = {};
+    const matchConditions = {
+      $or: [
+        { broadcast: 'global' },
+        { broadcast: 'self', createdBy: userId },
+        { broadcast: 'specific_user', targetUser: userId },
+      ],
+    };
 
-    if (status && status !== 'all') {
-      matchConditions.status = status;
+    if (isSuperAdmin) {
+      if (status && status !== 'all') {
+        matchConditions.status = status;
+      }
+    } else {
+      matchConditions.status = 'active';
     }
 
     if (broadcast) {
@@ -118,6 +126,10 @@ export const listNotifications = async (req, res, next) => {
       matchConditions.classification = classification;
     }
 
+    if (req.query.module && ['efile', 'kms'].includes(req.query.module)) {
+      matchConditions.module = req.query.module;
+    }
+
     if (priority) {
       matchConditions.priority = priority.toLowerCase();
     }
@@ -129,21 +141,20 @@ export const listNotifications = async (req, res, next) => {
     }
 
     if (search && typeof search === 'string' && search.trim()) {
-      const searchRegex = new RegExp(search.trim(), 'i');
-      matchConditions.$and = matchConditions.$and || [];
-      matchConditions.$and.push({
-        $or: [
-          { title: searchRegex },
-          { message: searchRegex },
-        ],
-      });
+      const searchRegex = new RegExp(escapeRegex(search.trim()), 'i');
+      matchConditions.$and = [
+        {
+          $or: [
+            { title: searchRegex },
+            { message: searchRegex },
+          ],
+        },
+      ];
     }
 
     const { page, pageSize, skip } = getPaginationParams(req.query);
 
-    // Dynamic aggregation pipeline joining NotificationRead to determine per-user isRead status
-    const pipeline = [
-      { $match: matchConditions },
+    const readLookupStages = [
       {
         $lookup: {
           from: 'notificationreads',
@@ -159,6 +170,8 @@ export const listNotifications = async (req, res, next) => {
                 },
               },
             },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
           ],
           as: 'userReadReceipt',
         },
@@ -170,163 +183,42 @@ export const listNotifications = async (req, res, next) => {
       },
     ];
 
-    // Filter by read/unread if requested
-    if (isRead === 'true') {
-      pipeline.push({ $match: { isRead: true } });
-    } else if (isRead === 'false') {
-      pipeline.push({ $match: { isRead: false } });
-    }
-
-    pipeline.push({
-      $facet: {
-        totalCount: [{ $count: 'total' }],
-        paginatedData: [
-          { $sort: { notifyDate: -1, createdAt: -1 } },
-          { $skip: skip },
-          { $limit: pageSize },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'createdBy',
-              foreignField: '_id',
-              as: 'createdBy',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, role: 1 } }],
-            },
-          },
-          { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'targetUser',
-              foreignField: '_id',
-              as: 'targetUser',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, employeeId: 1, designation: 1 } }],
-            },
-          },
-          { $unwind: { path: '$targetUser', preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: 'documents',
-              localField: 'fileReferenceId',
-              foreignField: '_id',
-              as: 'fileReferenceId',
-              pipeline: [{ $project: { _id: 1, fileNumber: 1, title: 1, subject: 1 } }],
-            },
-          },
-          { $unwind: { path: '$fileReferenceId', preserveNullAndEmptyArrays: true } },
-          {
-            $project: {
-              userReadReceipt: 0,
-              __v: 0,
-            },
-          },
-        ],
-      },
-    });
-
-    const [result] = await Notification.aggregate(pipeline);
-    const total = result?.totalCount?.[0]?.total || 0;
-    const notifications = result?.paginatedData || [];
-
-    res.status(200).json(
-      formatPaginatedResponse({
-        total,
-        page,
-        pageSize,
-        data: notifications,
-      })
-    );
-  } catch (error) {
-    next(error);
-  }
-};
-
-/**
- * 3. User Notification Feed (Global Broadcasts + Notifications Targeted to Him)
- * Accessible to all authenticated users (Employees, Dept Admins, etc.)
- * GET /api/notifications/my
- */
-export const getMyNotifications = async (req, res, next) => {
-  try {
-    const rawUserId = req.user.id || req.user._id;
-    const userId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : rawUserId;
-
-    const {
-      priority,
-      classification,
-      isRead,
-      search,
-      dateFrom,
-      dateTo,
-    } = req.query;
-
-    const matchConditions = {
-      status: 'active',
-      $or: [
-        { broadcast: 'global' },
-        { broadcast: 'specific_user', targetUser: userId },
-      ],
-    };
-
-    if (priority) {
-      matchConditions.priority = priority.toLowerCase();
-    }
-
-    if (classification) {
-      matchConditions.classification = classification;
-    }
-
-    if (dateFrom || dateTo) {
-      matchConditions.notifyDate = {};
-      if (dateFrom) matchConditions.notifyDate.$gte = new Date(dateFrom);
-      if (dateTo) matchConditions.notifyDate.$lte = new Date(dateTo);
-    }
-
-    if (search && typeof search === 'string' && search.trim()) {
-      const searchRegex = new RegExp(search.trim(), 'i');
-      matchConditions.$and = matchConditions.$and || [];
-      matchConditions.$and.push({
-        $or: [
-          { title: searchRegex },
-          { message: searchRegex },
-        ],
-      });
-    }
-
-    const { page, pageSize, skip } = getPaginationParams(req.query);
-
-    const pipeline = [
-      { $match: matchConditions },
+    const populateAndProjectStages = [
       {
         $lookup: {
-          from: 'notificationreads',
-          let: { notifId: '$_id' },
-          pipeline: [
-            {
-              $match: {
-                $expr: {
-                  $and: [
-                    { $eq: ['$notificationId', '$$notifId'] },
-                    { $eq: ['$userId', userId] },
-                  ],
-                },
-              },
-            },
-          ],
-          as: 'userReadReceipt',
+          from: 'users',
+          localField: 'createdBy',
+          foreignField: '_id',
+          as: 'createdBy',
+          pipeline: [{ $project: { _id: 1, name: 1, email: 1, role: 1 } }],
         },
       },
+      { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
       {
-        $addFields: {
-          isRead: { $gt: [{ $size: '$userReadReceipt' }, 0] },
+        $project: {
+          _id: 1,
+          title: 1,
+          message: 1,
+          fileReferenceNumber: 1,
+          module: 1,
+          kmsEntityType: 1,
+          kmsEntityId: 1,
+          kmsAction: 1,
+          priority: 1,
+          notifyDate: 1,
+          isRead: 1,
+          createdBy: 1,
+          createdAt: 1,
         },
       },
     ];
 
-    if (isRead === 'true') {
-      pipeline.push({ $match: { isRead: true } });
-    } else if (isRead === 'false') {
-      pipeline.push({ $match: { isRead: false } });
+    const pipeline = [{ $match: matchConditions }];
+
+    // Compute isRead before $facet only when filtering by isRead; otherwise paginate first to minimize lookup work
+    const hasReadFilter = isRead === 'true' || isRead === 'false';
+    if (hasReadFilter) {
+      pipeline.push(...readLookupStages, { $match: { isRead: isRead === 'true' } });
     }
 
     pipeline.push({
@@ -336,42 +228,8 @@ export const getMyNotifications = async (req, res, next) => {
           { $sort: { notifyDate: -1, createdAt: -1 } },
           { $skip: skip },
           { $limit: pageSize },
-          {
-            $lookup: {
-              from: 'documents',
-              localField: 'fileReferenceId',
-              foreignField: '_id',
-              as: 'fileReferenceId',
-              pipeline: [{ $project: { _id: 1, fileNumber: 1, title: 1, subject: 1 } }],
-            },
-          },
-          { $unwind: { path: '$fileReferenceId', preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'createdBy',
-              foreignField: '_id',
-              as: 'createdBy',
-              pipeline: [{ $project: { _id: 1, name: 1, email: 1, role: 1 } }],
-            },
-          },
-          { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
-          {
-            $project: {
-              _id: 1,
-              title: 1,
-              fileReferenceId: 1,
-              notifyDate: 1,
-              priority: 1,
-              createdBy: 1,
-              targetEmployeeId: 1,
-              message: 1,
-              status: 1,
-              createdAt: 1,
-              updatedAt: 1,
-              isRead: 1,
-            },
-          },
+          ...(hasReadFilter ? [] : readLookupStages),
+          ...populateAndProjectStages,
         ],
       },
     });

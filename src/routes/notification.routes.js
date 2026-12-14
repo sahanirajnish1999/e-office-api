@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import {
-  getMyNotifications,
   getNotificationCounts,
   listNotifications,
   createNotification,
@@ -18,16 +17,13 @@ const router = Router();
 // All notification operations require authentication
 router.use(authenticateToken);
 
-// 1. User Notification Feed (Global Broadcasts + Notifications Targeted to Him)
-router.get('/my', checkPermission('canViewNotifications'), getMyNotifications);
-
-// 2. Specific Counts API: total, global, specific user, self, unread (Admin Desk Only)
+// 1. Specific Counts API: total, global, specific user, self, unread (Admin Desk Only)
 router.get('/counts', checkPermission('canViewNotifications'), getNotificationCounts);
 
-// 3. Mark all notifications as read (All Users)
+// 2. Mark all notifications as read (All Users)
 router.patch('/mark-all-read', checkPermission('canViewNotifications'), markAllAsRead);
 
-// 4. Administrative Paginated List of Notifications (Admin Desk Only)
+// 3. Role-Based Paginated Notifications Feed (All Users - Own Feed Only)
 router.get('/', checkPermission('canViewNotifications'), listNotifications);
 
 // 5. Create notification / broadcast / reminder

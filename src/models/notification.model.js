@@ -113,6 +113,28 @@ const notificationSchema = new mongoose.Schema(
       default: 'active',
       index: true,
     },
+
+    // Additive KMS Integration Fields (default 'efile' preserves zero regression)
+    module: {
+      type: String,
+      enum: ['efile', 'kms'],
+      default: 'efile',
+      index: true,
+    },
+    kmsEntityType: {
+      type: String,
+      enum: ['Document', 'Folder', ''],
+      default: '',
+    },
+    kmsEntityId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    kmsAction: {
+      type: String,
+      default: '',
+      trim: true,
+    },
   },
   {
     timestamps: true,
@@ -124,6 +146,8 @@ const notificationSchema = new mongoose.Schema(
     },
   }
 );
+
+notificationSchema.index({ status: 1, notifyDate: -1, createdAt: -1 });
 
 export const Notification = mongoose.model('Notification', notificationSchema);
 export default Notification;
