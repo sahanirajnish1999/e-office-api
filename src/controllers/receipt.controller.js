@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { Receipt } from '../models/receipt.model.js';
 import { ReceiptFile } from '../models/receipt.file.model.js';
 import { ReceiptMovement } from '../models/receipt.movement.model.js';
+import { ReceiptInboxItem } from '../models/receipt.inbox.item.model.js';
 import { Document } from '../models/document.model.js';
 import { DocumentContact } from '../models/document.contact.model.js';
 import { DocumentPermission } from '../models/document.permission.model.js';
@@ -252,6 +253,20 @@ export const createReceipt = async (req, res, next) => {
       });
     }
 
+    if (forwardTargetUser && !isUnmockedOffline(ReceiptInboxItem, 'create')) {
+      await ReceiptInboxItem.create({
+        receiptId: receipt._id,
+        movementId: createdMovement?._id || null,
+        recipientUserId: forwardTargetUser._id,
+        senderUserId: userId,
+        deliveryType: 'TO',
+        isRead: false,
+        isArchived: false,
+        isRecalled: false,
+        deliveredAt: now,
+      });
+    }
+
     let createdContact = null;
     if (hasContactData) {
       createdContact = await DocumentContact.create({
@@ -420,6 +435,131 @@ const buildReceiptFacetStage = ({ skip, pageSize, hasSearch = false }) => {
  * Triggered by default when neither ?receiptId nor ?isAdmin=true is provided.
  * Supports ?scope=inbox | created | sent (or omitted for all role-accessible receipts).
  */
+const runTimelineReceiptAggregation = async (
+  req,
+  res,
+  {
+    model,
+    initialMatch,
+    sortField,
+    receiptStatusFilter = null,
+    groupFields = {},
+    mergeFields = {},
+    projectionExtra = {},
+    page,
+    pageSize,
+    skip,
+  }
+) => {
+  const { year, nature, mainCategory, search, view } = req.query;
+  const cleanView = view !== undefined ? String(view).trim().toLowerCase() : 'timeline';
+  if (cleanView && !['timeline', 'thread'].includes(cleanView)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid view. Allowed values: 'timeline', 'thread'",
+    });
+  }
+
+  const receiptMatch = {
+    $expr: { $eq: ['$_id', '$$receiptId'] },
+    ...(receiptStatusFilter ? { status: receiptStatusFilter } : {}),
+  };
+  applyCommonReceiptFilters(receiptMatch, { year, nature, mainCategory });
+
+  const pipeline = [{ $match: initialMatch }, { $sort: { [sortField]: -1, _id: -1 } }];
+
+  if (cleanView === 'thread') {
+    pipeline.push(
+      {
+        $group: {
+          _id: '$receiptId',
+          receiptId: { $first: '$receiptId' },
+          ...groupFields,
+        },
+      },
+      { $sort: { [sortField]: -1, _id: -1 } }
+    );
+  }
+
+  pipeline.push(
+    {
+      $lookup: {
+        from: 'receipts',
+        let: { receiptId: '$receiptId' },
+        pipeline: [{ $match: receiptMatch }, { $limit: 1 }],
+        as: '_receipt',
+      },
+    },
+    { $unwind: '$_receipt' },
+    {
+      $replaceRoot: {
+        newRoot: {
+          $mergeObjects: ['$_receipt', mergeFields],
+        },
+      },
+    }
+  );
+
+  const searchStages = buildSearchStages(search);
+  const hasSearch = searchStages.length > 0;
+  pipeline.push(
+    ...searchStages,
+    {
+      $facet: {
+        totalCount: [{ $count: 'total' }],
+        paginatedData: [
+          { $sort: { _timelineAt: -1, diaryDate: -1, createdAt: -1 } },
+          { $skip: skip },
+          { $limit: pageSize },
+          ...(hasSearch ? buildFileLookup() : buildReceiptPopulationLookups()),
+          { $project: { ...RECEIPT_RESPONSE_PROJECTION, ...projectionExtra } },
+        ],
+      },
+    }
+  );
+
+  const [result] = await model.aggregate(pipeline);
+  const total = result?.totalCount?.[0]?.total || 0;
+  const data = result?.paginatedData || [];
+
+  return res.status(200).json(formatPaginatedResponse({ total, page, pageSize, data }));
+};
+
+const getInboxScopedReceipts = (req, res, pagination) =>
+  runTimelineReceiptAggregation(req, res, {
+    model: ReceiptInboxItem,
+    initialMatch: {
+      recipientUserId: toObjId(req.user.id || req.user._id),
+      isRecalled: false,
+      isArchived: false,
+    },
+    sortField: 'deliveredAt',
+    receiptStatusFilter: { $in: ['inbox', 'sent'] },
+    groupFields: {
+      deliveryType: { $first: '$deliveryType' },
+      deliveredAt: { $first: '$deliveredAt' },
+    },
+    mergeFields: { deliveryType: '$deliveryType', _timelineAt: '$deliveredAt' },
+    projectionExtra: { deliveryType: 1, arrivedAt: '$_timelineAt' },
+    ...pagination,
+  });
+
+const getSentScopedReceipts = (req, res, pagination) =>
+  runTimelineReceiptAggregation(req, res, {
+    model: ReceiptMovement,
+    initialMatch: {
+      fromUserId: toObjId(req.user.id || req.user._id),
+      status: { $ne: 'recalled' },
+    },
+    sortField: 'sentAt',
+    groupFields: {
+      sentAt: { $first: '$sentAt' },
+    },
+    mergeFields: { _timelineAt: '$sentAt' },
+    projectionExtra: { sentAt: '$_timelineAt' },
+    ...pagination,
+  });
+
 const getUserScopedReceipts = async (req, res) => {
   const { scope, year, nature, mainCategory, search } = req.query;
   const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
@@ -435,11 +575,16 @@ const getUserScopedReceipts = async (req, res) => {
     });
   }
 
+  if (cleanScope === 'inbox') {
+    return getInboxScopedReceipts(req, res, { page, pageSize, skip });
+  }
+  if (cleanScope === 'sent') {
+    return getSentScopedReceipts(req, res, { page, pageSize, skip });
+  }
+
   // 2. Build base MongoDB filter for the requested workflow scope
   const filter = {};
-  if (cleanScope === 'inbox') {
-    filter.status = { $in: ['inbox', 'sent'] };
-  } else if (cleanScope === 'created') {
+  if (cleanScope === 'created') {
     filter.createdBy = userObjId;
     filter.status = 'created';
   }
@@ -465,8 +610,7 @@ const getUserScopedReceipts = async (req, res) => {
   applyCommonReceiptFilters(filter, { year, nature, mainCategory });
 
   const pipeline = [{ $match: filter }];
-  const needMovementLookup =
-    cleanScope === 'inbox' || cleanScope === 'sent' || req.user.role === 'employee';
+  const needMovementLookup = req.user.role === 'employee';
 
   // 5. Lookup active (non-recalled) movement records involving this user to determine inbox/sent/CC visibility
   if (needMovementLookup) {
@@ -500,18 +644,8 @@ const getUserScopedReceipts = async (req, res) => {
     });
   }
 
-  // 6. Apply post-lookup filters for inbox, sent, and employee-level access
+  // 6. Apply post-lookup filters for employee-level access
   const postLookupAnd = [];
-  if (cleanScope === 'inbox') {
-    postLookupAnd.push({
-      $or: [
-        { '_userMovs.isTo': true, currentHolderId: userObjId },
-        { '_userMovs.isCc': true },
-      ],
-    });
-  } else if (cleanScope === 'sent') {
-    postLookupAnd.push({ '_userMovs.isFrom': true });
-  }
 
   if (req.user.role === 'employee') {
     postLookupAnd.push({
@@ -773,6 +907,23 @@ const getSingleReceiptDetails = async (req, res, receiptId, { includeDetailField
       ]);
     }
 
+    if (userId && !isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
+      const inboxReadFilter = {
+        receiptId: receipt._id,
+        recipientUserId: toObjId(userId),
+        isRead: false,
+        isRecalled: false,
+      };
+      if (req.query?.inboxItemId && isValidObjectId(req.query.inboxItemId)) {
+        inboxReadFilter._id = toObjId(req.query.inboxItemId);
+      } else if (req.query?.deliveryType && ['TO', 'CC'].includes(String(req.query.deliveryType).toUpperCase())) {
+        inboxReadFilter.deliveryType = String(req.query.deliveryType).toUpperCase();
+      }
+      await ReceiptInboxItem.updateMany(inboxReadFilter, {
+        $set: { isRead: true, readAt: new Date() },
+      }).catch(() => null);
+    }
+
     const detailData = {
       _id: receipt._id,
       receiptNumber: receipt.receiptNumber,
@@ -842,7 +993,7 @@ export const getReceiptById = async (req, res, next) => {
  */
 export const getReceipts = async (req, res, next) => {
   try {
-    const { receiptId, isAdmin, scope } = req.query;
+    const { receiptId, isAdmin } = req.query;
 
     // Priority 1: Single receipt lookup by ID
     if (receiptId !== undefined && String(receiptId).trim() !== '') {
@@ -1077,6 +1228,49 @@ export const forwardReceipt = async (req, res, next) => {
         status: 'sent',
         sentAt: now,
       });
+    }
+
+    if (!isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
+      await ReceiptInboxItem.updateMany(
+        {
+          receiptId: receipt._id,
+          recipientUserId: userObjId,
+          deliveryType: 'TO',
+          isArchived: false,
+          isRecalled: false,
+        },
+        { $set: { isArchived: true, archivedAt: now } }
+      ).catch(() => null);
+    }
+
+    if (!isUnmockedOffline(ReceiptInboxItem, 'insertMany')) {
+      const inboxPayloads = [
+        {
+          receiptId: receipt._id,
+          movementId: movement?._id || null,
+          recipientUserId: targetUser._id,
+          senderUserId: userId,
+          deliveryType: 'TO',
+          isRead: false,
+          isArchived: false,
+          isRecalled: false,
+          deliveredAt: now,
+        },
+        ...ccResult.userIds.map((ccUserId) => ({
+          receiptId: receipt._id,
+          movementId: movement?._id || null,
+          recipientUserId: ccUserId,
+          senderUserId: userId,
+          deliveryType: 'CC',
+          isRead: false,
+          isArchived: false,
+          isRecalled: false,
+          deliveredAt: now,
+        })),
+      ];
+      await ReceiptInboxItem.insertMany(inboxPayloads, { ordered: false }).catch((err) =>
+        console.warn('Warning creating receipt inbox items:', err.message)
+      );
     }
 
     const notifPriority = toNotificationPriority(chosenPriority);
@@ -1419,10 +1613,32 @@ export const recallReceiptForward = async (req, res, next) => {
       }
     }
 
+    const recalledAt = new Date();
     movement.status = 'recalled';
-    movement.recalledAt = new Date();
+    movement.recalledAt = recalledAt;
     movement.remarks = cleanRemarks;
     await movement.save();
+
+    if (!isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
+      await ReceiptInboxItem.updateMany(
+        { movementId: movement._id, isRecalled: false },
+        { $set: { isRecalled: true, recalledAt } }
+      ).catch(() => null);
+    }
+
+    if (!isUnmockedOffline(ReceiptInboxItem, 'findOneAndUpdate')) {
+      await ReceiptInboxItem.findOneAndUpdate(
+        {
+          receiptId: receipt._id,
+          recipientUserId: movement.fromUserId,
+          deliveryType: 'TO',
+          isRecalled: false,
+          isArchived: true,
+        },
+        { $set: { isArchived: false, archivedAt: null } },
+        { sort: { deliveredAt: -1 } }
+      ).catch(() => null);
+    }
 
     receipt.currentHolderId = movement.fromUserId;
     if (receipt.status !== 'attached') {
