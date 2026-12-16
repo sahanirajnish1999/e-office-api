@@ -113,7 +113,7 @@ export const listDepartments = async (req, res, next) => {
       },
     });
 
-    // 2. Correlate Employee Count
+    // 2. Correlate Employee Count (includes employees and department admins)
     pipeline.push({
       $lookup: {
         from: 'users',
@@ -124,7 +124,7 @@ export const listDepartments = async (req, res, next) => {
               $expr: {
                 $and: [
                   { $eq: ['$departmentId', '$$deptId'] },
-                  { $eq: ['$role', 'employee'] },
+                  { $in: ['$role', ['employee', 'department_admin']] },
                 ],
               },
             },
