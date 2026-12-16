@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { Document } from '../models/document.model.js';
 
-export const checkDocumentAccess = (requiredPermission = 'canView') => {
+export const checkDocumentAccess = (requiredPermission = 'canView', { allowPendingReceiver = false } = {}) => {
   return async (req, res, next) => {
     try {
       const { id } = req.params;
@@ -97,7 +97,22 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         } else {
           const forwardOrClauses = [];
           if (userObjectId) forwardOrClauses.push({ targetUserId: userObjectId });
-          if (userDeptObjectId) forwardOrClauses.push({ targetDepartmentId: userDeptObjectId });
+          if (userDeptObjectId) {
+            forwardOrClauses.push(
+              allowPendingReceiver
+                ? {
+                    $or: [
+                      { targetDepartmentId: userDeptObjectId, status: 'receive' },
+                      {
+                        targetDepartmentId: userDeptObjectId,
+                        targetUserId: null,
+                        status: { $in: ['sent', 'resend'] },
+                      },
+                    ],
+                  }
+                : { targetDepartmentId: userDeptObjectId }
+            );
+          }
 
           if (forwardOrClauses.length > 0) {
             pipeline.push({
@@ -108,7 +123,7 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
                   {
                     $match: {
                       $expr: { $eq: ['$documentId', '$$docId'] },
-                      status: 'receive',
+                      status: allowPendingReceiver ? { $in: ['sent', 'resend', 'receive'] } : 'receive',
                       isDeletedForDept: false,
                       $or: forwardOrClauses,
                     },
@@ -117,6 +132,7 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
                     $project: {
                       targetUserId: 1,
                       targetDepartmentId: 1,
+                      status: 1,
                       accessControl: 1,
                       targetAudience: 1,
                     },
@@ -281,10 +297,13 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         }
       }
 
-      // 3. Check Forwarded Departments Access via DocumentForward collection (requires file to be received)
+      // 3. Check Forwarded Departments Access via DocumentForward collection
       if (!hasAccess && userDeptStr) {
         const forwardedRecord = _accessForwards.find(
-          (f) => f.targetDepartmentId && f.targetDepartmentId.toString() === userDeptStr
+          (f) =>
+            f.targetDepartmentId &&
+            f.targetDepartmentId.toString() === userDeptStr &&
+            (!allowPendingReceiver || f.status === 'receive' || !f.targetUserId)
         );
 
         if (forwardedRecord) {

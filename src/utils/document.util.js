@@ -252,6 +252,28 @@ export const buildDocumentScopePipelineStages = ({
 
   if (scope === 'created') {
     match.createdBy = userObjId;
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                forwardedBy: userObjId,
+                status: { $in: ['sent', 'resend', 'receive'] },
+                isDeletedForDept: false,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_createdSentFwds',
+        },
+      },
+      { $match: { '_createdSentFwds.0': { $exists: false } } }
+    );
   }
 
   // Role-based access scoping
@@ -350,9 +372,11 @@ export const buildDocumentScopePipelineStages = ({
                   {
                     status: { $in: ['sent', 'resend'] },
                     targetUserId: userObjId,
+                    isCompleted: { $ne: true },
                   },
                   {
                     status: 'receive',
+                    isCompleted: { $ne: true },
                     $or: [{ receivedBy: userObjId }, { targetUserId: userObjId }],
                   },
                   {
@@ -484,6 +508,7 @@ export const buildDocumentScopePipelineStages = ({
               $match: {
                 $expr: { $eq: ['$documentId', '$$docId'] },
                 isDeletedForDept: false,
+                isCompleted: { $ne: true },
                 $or: [
                   { $and: [{ status: { $in: ['sent', 'resend'] } }, { $or: targetOr }] },
                   { $and: [{ status: 'receive' }, { $or: [{ receivedBy: userObjId }, ...targetOr] }] },

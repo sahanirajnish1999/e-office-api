@@ -159,6 +159,30 @@ const documentForwardSchema = new mongoose.Schema(
       default: false,
       index: true,
     },
+    isCompleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    reviewStatus: {
+      type: String,
+      enum: ['pending', 'approved', 'rejected'],
+      default: 'pending',
+    },
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+    reviewRemarks: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     deletedAt: {
       type: Date,
     },

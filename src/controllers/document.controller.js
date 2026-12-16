@@ -160,6 +160,151 @@ const notifyForwardRecipients = async ({
   }
 };
 
+const acceptForwardCustody = async ({
+  document,
+  forwardRecord,
+  receiverUser,
+  remarks = '',
+  req,
+}) => {
+  const receiverId = receiverUser.id || receiverUser._id;
+
+  if (!isUnmockedOffline(Document, 'findByIdAndUpdate')) {
+    await Document.findByIdAndUpdate(document._id, { currentHolderId: receiverId }).catch(() => {});
+  }
+
+  // Grant DocumentPermission to recipient officer
+  const permUserId = forwardRecord.targetUserId || receiverId;
+  await DocumentPermission.findOneAndUpdate(
+    { documentId: document._id, userId: permUserId },
+    {
+      $set: {
+        documentId: document._id,
+        userId: permUserId,
+        departmentId: forwardRecord.targetDepartmentId || null,
+        permissions: {
+          canView: true,
+          canRemark: true,
+          canSuggestChange: true,
+          canDownload: true,
+        },
+        grantedBy: forwardRecord.forwardedBy,
+      },
+    },
+    { upsert: true, new: true }
+  );
+
+  // If allowedUsers were attached to the forward, grant them permissions now
+  if (Array.isArray(forwardRecord.allowedUsers) && forwardRecord.allowedUsers.length > 0) {
+    const permDocs = forwardRecord.allowedUsers.map((u) => ({
+      documentId: document._id,
+      userId: u.userId,
+      departmentId: forwardRecord.targetDepartmentId || null,
+      permissions: u.permissions || {
+        canView: true,
+        canRemark: true,
+        canSuggestChange: true,
+        canDownload: true,
+      },
+      grantedBy: forwardRecord.forwardedBy,
+    }));
+    await DocumentPermission.insertMany(permDocs, { ordered: false }).catch(() => {});
+  }
+
+  await recordDocumentLog({
+    fileId: document._id,
+    fileNumber: document.fileNumber || '',
+    user: receiverUser,
+    action: 'File Received',
+    details: `Document received and custody accepted by ${receiverUser.name || receiverUser.email}${forwardRecord.isPhysicalFileReceived ? ' (Physical file received)' : ''}${remarks ? `. Remarks: ${remarks}` : ''}`,
+    req,
+  });
+};
+
+const autoReceivePendingForwardForViewer = async ({ documentId, document, user, req }) => {
+  if (isUnmockedOffline(DocumentForward, 'findOneAndUpdate')) return;
+
+  const currentUserId = user?.id || user?._id;
+  if (!currentUserId || !isValidObjectId(currentUserId)) return;
+
+  const userObjId = new mongoose.Types.ObjectId(currentUserId);
+  const userDeptStr = user?.departmentId ? user.departmentId.toString() : null;
+  const userDeptObjId =
+    userDeptStr && isValidObjectId(userDeptStr) ? new mongoose.Types.ObjectId(userDeptStr) : null;
+
+  const allowedDeptFwdAccess = user.isAuthorizedOfficer
+    ? ['general', 'all_employees', 'restricted']
+    : ['general', 'all_employees'];
+
+  const receiverOrClauses = [{ targetUserId: userObjId }];
+  if (userDeptObjId) {
+    receiverOrClauses.push({
+      targetDepartmentId: userDeptObjId,
+      targetUserId: null,
+      forwardedBy: { $ne: userObjId },
+      ...(user.role === 'department_admin' ? {} : { accessControl: { $in: allowedDeptFwdAccess } }),
+    });
+  }
+
+  const now = new Date();
+  const receivedForward = await DocumentForward.findOneAndUpdate(
+    {
+      documentId: new mongoose.Types.ObjectId(documentId),
+      status: { $in: ['sent', 'resend'] },
+      isDeletedForDept: false,
+      $or: receiverOrClauses,
+    },
+    {
+      $set: {
+        status: 'receive',
+        receivedBy: userObjId,
+        receivedTime: now,
+      },
+    },
+    {
+      new: true,
+      sort: { sentAt: -1, createdAt: -1 },
+    }
+  );
+
+  if (!receivedForward) return;
+
+  await acceptForwardCustody({
+    document: document || { _id: new mongoose.Types.ObjectId(documentId), fileNumber: '' },
+    forwardRecord: receivedForward,
+    receiverUser: user,
+    req,
+  });
+};
+
+const completeSenderInboxForwards = async ({ documentId, excludeForwardId, senderUser }) => {
+  if (isUnmockedOffline(DocumentForward, 'updateMany')) return;
+
+  const senderId = senderUser?.id || senderUser?._id;
+  if (!senderId || !isValidObjectId(senderId)) return;
+
+  const senderObjId = new mongoose.Types.ObjectId(senderId);
+  const senderDeptStr = senderUser?.departmentId ? senderUser.departmentId.toString() : null;
+  const senderDeptObjId =
+    senderDeptStr && isValidObjectId(senderDeptStr) ? new mongoose.Types.ObjectId(senderDeptStr) : null;
+
+  await DocumentForward.updateMany(
+    {
+      ...(excludeForwardId ? { _id: { $ne: excludeForwardId } } : {}),
+      documentId,
+      isDeletedForDept: false,
+      isCompleted: { $ne: true },
+      status: { $in: ['sent', 'resend', 'receive'] },
+      $or: [
+        { targetUserId: senderObjId },
+        { receivedBy: senderObjId },
+        ...(senderDeptObjId ? [{ targetDepartmentId: senderDeptObjId, targetUserId: null }] : []),
+      ],
+    },
+    { $set: { isCompleted: true } }
+  ).catch(() => {});
+};
+
 const resolveFileCreationContext = async ({
   req,
   departmentId,
@@ -537,6 +682,7 @@ export const createDocument = async (req, res, next) => {
   }
 };
 
+
 /**
  * 2. Search & List Documents
  * Filter by Department, Date, Subject, Accessor, Shelf, Alphabetical (A-Z)
@@ -656,6 +802,125 @@ export const searchAndListDocuments = async (req, res, next) => {
         ]
       : [];
 
+    const userDeptId = req.user?.departmentId;
+    const userDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
+
+    if (cleanScope === 'sent') {
+      const sentMatch = {
+        forwardedBy: userObjId,
+        status: { $in: ['sent', 'resend', 'receive'] },
+        isDeletedForDept: false,
+      };
+      const sentSort =
+        sortAlphabetical === 'true' || sortAlphabetical === 'asc'
+          ? { '_doc.title': 1, sentAt: -1 }
+          : sortAlphabetical === 'desc'
+          ? { '_doc.title': -1, sentAt: -1 }
+          : { sentAt: -1, createdAt: -1 };
+
+      const [sentResult] = await DocumentForward.aggregate([
+        { $match: sentMatch },
+        {
+          $lookup: {
+            from: 'documents',
+            let: { docId: '$documentId' },
+            pipeline: [
+              { $match: { $expr: { $eq: ['$_id', '$$docId'] }, ...query } },
+              {
+                $project: {
+                  _id: 1,
+                  compNo: 1,
+                  fileNumber: 1,
+                  title: 1,
+                  subject: 1,
+                  mainCategory: 1,
+                  subCategory: 1,
+                  createdAt: 1,
+                  createdBy: 1,
+                },
+              },
+            ],
+            as: '_doc',
+          },
+        },
+        { $unwind: '$_doc' },
+        {
+          $facet: {
+            totalCount: [{ $count: 'total' }],
+            paginatedData: [
+              { $sort: sentSort },
+              { $skip: skip },
+              { $limit: pageSize },
+              {
+                $lookup: {
+                  from: 'users',
+                  localField: 'targetUserId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+                  as: '_targetUser',
+                },
+              },
+              { $unwind: { path: '$_targetUser', preserveNullAndEmptyArrays: true } },
+              {
+                $lookup: {
+                  from: 'departments',
+                  localField: 'targetDepartmentId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { _id: 0, name: 1 } }],
+                  as: '_targetDept',
+                },
+              },
+              { $unwind: { path: '$_targetDept', preserveNullAndEmptyArrays: true } },
+              ...(isAdminRole
+                ? [
+                    {
+                      $lookup: {
+                        from: 'users',
+                        localField: '_doc.createdBy',
+                        foreignField: '_id',
+                        pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+                        as: '_docCreatedBy',
+                      },
+                    },
+                    { $unwind: { path: '$_docCreatedBy', preserveNullAndEmptyArrays: true } },
+                  ]
+                : []),
+              {
+                $project: {
+                  _id: '$_doc._id',
+                  compNo: '$_doc.compNo',
+                  fileNumber: '$_doc.fileNumber',
+                  subject: '$_doc.subject',
+                  mainCategory: '$_doc.mainCategory',
+                  subCategory: '$_doc.subCategory',
+                  createdAt: '$_doc.createdAt',
+                  ...(isAdminRole ? { createdBy: '$_docCreatedBy' } : {}),
+                  sendTo: {
+                    _id: '$_targetUser._id',
+                    name: '$_targetUser.name',
+                    departmentName: '$_targetDept.name',
+                    designation: '$_targetUser.designation',
+                  },
+                  sendAT: '$sentAt',
+                  dueDate: '$dueDate',
+                  isReceived: { $eq: ['$status', 'receive'] },
+                },
+              },
+            ],
+          },
+        },
+      ]);
+
+      return res.status(200).json(
+        formatPaginatedResponse({
+          total: sentResult?.totalCount?.[0]?.total || 0,
+          page,
+          pageSize,
+          data: sentResult?.paginatedData || [],
+        })
+      );
+    }
+
     let paginatedDataStages;
     if (cleanScope === 'created') {
       paginatedDataStages = [
@@ -676,14 +941,18 @@ export const searchAndListDocuments = async (req, res, next) => {
           },
         },
       ];
-    } else if (cleanScope === 'sent' || cleanScope === 'inbox') {
-      const fwdMatch = {
+    } else if (cleanScope === 'inbox') {
+      const inboxFwdMatch = {
         $expr: { $eq: ['$documentId', '$$docId'] },
         status: { $in: ['sent', 'resend', 'receive'] },
+        isDeletedForDept: false,
+        isCompleted: { $ne: true },
+        $or: [
+          { targetUserId: userObjId },
+          { receivedBy: userObjId },
+          ...(userDeptObjId ? [{ targetDepartmentId: userDeptObjId, targetUserId: null }] : []),
+        ],
       };
-      if (cleanScope === 'sent' && userObjId) {
-        fwdMatch.forwardedBy = userObjId;
-      }
 
       paginatedDataStages = [
         { $sort: sortOptions },
@@ -694,7 +963,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             from: 'documentforwards',
             let: { docId: '$_id' },
             pipeline: [
-              { $match: fwdMatch },
+              { $match: inboxFwdMatch },
               { $sort: { sentAt: -1 } },
               { $limit: 1 },
               {
@@ -752,9 +1021,8 @@ export const searchAndListDocuments = async (req, res, next) => {
             },
             sendAT: '$_latestFwd.sentAt',
             dueDate: '$_latestFwd.dueDate',
-            ...(cleanScope === 'sent'
-              ? { isReceived: { $eq: ['$_latestFwd.status', 'receive'] } }
-              : { receivedAt: '$_latestFwd.receivedTime', openingRemarks: 1 }),
+            receivedAt: '$_latestFwd.receivedTime',
+            openingRemarks: 1,
           },
         },
       ];
@@ -844,6 +1112,7 @@ export const searchAndListDocuments = async (req, res, next) => {
   }
 };
 
+
 /**
  * 3. Get Document Details
  */
@@ -859,6 +1128,14 @@ export const getDocumentById = async (req, res, next) => {
     }
 
     const currentUserId = req.user.id || req.user._id;
+
+    // Auto-mark forwarded document as received when opened by the intended receiver
+    await autoReceivePendingForwardForViewer({
+      documentId: id,
+      document: req.document,
+      user: req.user,
+      req,
+    });
 
     // Single-roundtrip aggregation pipeline: replaces 15 separate queries with 1 database operation
     const [document] = await Document.aggregate([
@@ -1245,6 +1522,7 @@ export const getDocumentById = async (req, res, next) => {
   }
 };
 
+
 /**
  * 4. Update Access Control & Target Audience
  * Admin / Super Admin
@@ -1316,6 +1594,7 @@ export const updatePermissions = async (req, res, next) => {
   }
 };
 
+
 /**
  * 5. List Permissions for a Document (Paginated, handles 500 - 2,000+ users easily)
  */
@@ -1386,6 +1665,7 @@ export const listDocumentPermissions = async (req, res, next) => {
   }
 };
 
+
 /**
  * 6. Bulk Grant Document Permissions to Specific Users
  */
@@ -1449,6 +1729,7 @@ export const grantDocumentPermissions = async (req, res, next) => {
   }
 };
 
+
 /**
  * 7. Revoke Document Permission for a Specific User
  */
@@ -1485,6 +1766,7 @@ export const revokeDocumentPermission = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 8. Forward Document to Another Department / Officer
@@ -1596,6 +1878,7 @@ export const forwardDocument = async (req, res, next) => {
         documentId: document._id,
         targetUserId,
         status: { $in: ['draft', 'sent', 'resend', 'receive'] },
+        isCompleted: { $ne: true },
         isDeletedForDept: false,
       });
 
@@ -1617,6 +1900,7 @@ export const forwardDocument = async (req, res, next) => {
         targetDepartmentId,
         targetUserId: null,
         status: { $in: ['draft', 'sent', 'resend', 'receive'] },
+        isCompleted: { $ne: true },
         isDeletedForDept: false,
       });
 
@@ -1677,9 +1961,14 @@ export const forwardDocument = async (req, res, next) => {
       ? `officer '${targetUser.name}' (${targetScopeLabel})`
       : `'${targetDept.name}' department`;
 
-    // Lock green stickies, transfer custody if targetUserId is set, and log/notify when sent
+    // Lock green stickies, complete prior inbox forward, transfer custody, and log/notify when sent
     if (initialStatus === 'sent') {
       await lockSentDocumentStickies(document._id);
+      await completeSenderInboxForwards({
+        documentId: document._id,
+        excludeForwardId: forwardRecord._id,
+        senderUser: req.user,
+      });
 
       if (targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
         await Document.findByIdAndUpdate(document._id, { currentHolderId: targetUserId }).catch(() => {});
@@ -1738,6 +2027,7 @@ export const forwardDocument = async (req, res, next) => {
   }
 };
 
+
 /**
  * 8.1 Dispatch Draft Forward
  */
@@ -1779,6 +2069,11 @@ export const sendDraftForward = async (req, res, next) => {
     forwardRecord.sentAt = new Date();
     await forwardRecord.save();
     await lockSentDocumentStickies(document._id);
+    await completeSenderInboxForwards({
+      documentId: document._id,
+      excludeForwardId: forwardRecord._id,
+      senderUser: req.user,
+    });
     if (forwardRecord.targetUserId && !isUnmockedOffline(Document, 'findByIdAndUpdate')) {
       await Document.findByIdAndUpdate(document._id, { currentHolderId: forwardRecord.targetUserId }).catch(() => {});
     }
@@ -1828,6 +2123,7 @@ export const sendDraftForward = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 8.2 Resend Forwarded Document
@@ -1955,6 +2251,7 @@ export const resendForward = async (req, res, next) => {
   }
 };
 
+
 /**
  * 8.3 Recall Forwarded Document
  */
@@ -2060,6 +2357,7 @@ export const recallForward = async (req, res, next) => {
   }
 };
 
+
 /**
  * 8.4 Receive Forwarded Document
  * Recipient accepts custody: stamps receivedTime, unlocks permissions, creates workflow status and audit log
@@ -2145,55 +2443,11 @@ export const receiveForward = async (req, res, next) => {
     }
 
     await forwardRecord.save();
-    if (!isUnmockedOffline(Document, 'findByIdAndUpdate')) {
-      await Document.findByIdAndUpdate(document._id, { currentHolderId: req.user.id }).catch(() => {});
-    }
-
-    // 1. Grant DocumentPermission to recipient officer
-    const permUserId = forwardRecord.targetUserId || req.user.id;
-    await DocumentPermission.findOneAndUpdate(
-      { documentId: document._id, userId: permUserId },
-      {
-        $set: {
-          documentId: document._id,
-          userId: permUserId,
-          departmentId: forwardRecord.targetDepartmentId,
-          permissions: {
-            canView: true,
-            canRemark: true,
-            canSuggestChange: true,
-            canDownload: true,
-          },
-          grantedBy: forwardRecord.forwardedBy,
-        },
-      },
-      { upsert: true, new: true }
-    );
-
-    // If allowedUsers were attached to the forward, grant them permissions now
-    if (forwardRecord.allowedUsers && Array.isArray(forwardRecord.allowedUsers) && forwardRecord.allowedUsers.length > 0) {
-      const permDocs = forwardRecord.allowedUsers.map((u) => ({
-        documentId: document._id,
-        userId: u.userId,
-        departmentId: forwardRecord.targetDepartmentId,
-        permissions: u.permissions || {
-          canView: true,
-          canRemark: true,
-          canSuggestChange: true,
-          canDownload: true,
-        },
-        grantedBy: forwardRecord.forwardedBy,
-      }));
-      await DocumentPermission.insertMany(permDocs, { ordered: false }).catch(() => {});
-    }
-
-    // 2. Create Audit DocumentLog
-    await recordDocumentLog({
-      fileId: document._id,
-      fileNumber: document.fileNumber || '',
-      user: req.user,
-      action: 'File Received',
-      details: `Document received and custody accepted by ${req.user.name || req.user.email}${forwardRecord.isPhysicalFileReceived ? ' (Physical file received)' : ''}${remarks ? `. Remarks: ${remarks}` : ''}`,
+    await acceptForwardCustody({
+      document,
+      forwardRecord,
+      receiverUser: req.user,
+      remarks,
       req,
     });
 
@@ -2229,6 +2483,7 @@ export const receiveForward = async (req, res, next) => {
   }
 };
 
+
 /**
  * 8.5 Get Pending Receipt Forwards (Incoming Queue)
  */
@@ -2239,6 +2494,7 @@ export const getPendingReceiptForwards = async (req, res, next) => {
 
     const query = {
       isDeletedForDept: false,
+      isCompleted: { $ne: true },
       status: { $in: ['sent', 'resend'] },
       $or: [
         { targetUserId: userId },
@@ -2269,6 +2525,7 @@ export const getPendingReceiptForwards = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 9. Update Forwarded Department Permissions
@@ -2355,6 +2612,7 @@ export const updateForwardedPermissions = async (req, res, next) => {
     next(error);
   }
 };
+
 ;
 
 /**
@@ -2398,6 +2656,7 @@ export const addRemark = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 11. Add Virtual Sticky Note (Colorful)
@@ -2464,6 +2723,7 @@ export const addSticky = async (req, res, next) => {
   }
 };
 
+
 /**
  * 12. Withdraw File
  */
@@ -2499,6 +2759,7 @@ export const withdrawFile = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 14.1 Archive & Preserve Document (Update Preserved Document)
@@ -2569,6 +2830,7 @@ export const archiveDocument = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 14.2 List Archived & Preserved Documents (Paginated)
@@ -2711,6 +2973,7 @@ export const listArchivedDocuments = async (req, res, next) => {
   }
 };
 
+
 /**
  * 15. Employee Self-Delete (Remove Access from Personal View)
  */
@@ -2739,6 +3002,7 @@ export const employeeSelfDelete = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 16. Department Admin Delete (Delete from Department Only)
@@ -2792,6 +3056,7 @@ export const departmentDelete = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 17. Permanent Hard Delete (Super Admin strictly)
@@ -2871,6 +3136,7 @@ export const permanentDelete = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * Build role-based $match filter for DocumentLog queries.
@@ -3034,6 +3300,7 @@ export const getDocumentLogs = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * 20. Get All Document Activity Logs (Global, Super Admin only)
@@ -3207,6 +3474,7 @@ export const getAllDocumentLogs = async (req, res, next) => {
   }
 };
 
+
 /**
  * Get document and file counts for the current user (Department Admin, Employee, Super Admin)
  * GET /api/documents/my-counts
@@ -3239,6 +3507,26 @@ export const getMyDocumentCounts = async (req, res, next) => {
           ],
           totalCreatedFiles: [
             { $match: { createdBy: userObjId } },
+            {
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      forwardedBy: userObjId,
+                      status: { $in: ['sent', 'resend', 'receive'] },
+                      isDeletedForDept: false,
+                    },
+                  },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_createdSentFwds',
+              },
+            },
+            { $match: { '_createdSentFwds.0': { $exists: false } } },
             { $count: 'count' },
           ],
           totalUrgentFiles: [
@@ -3291,6 +3579,7 @@ export const getMyDocumentCounts = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * Search & List Documents with Alphabetical Title Index (A-Z)
@@ -3493,6 +3782,7 @@ export const searchAndListDocumentsAlphabetical = async (req, res, next) => {
   }
 };
 
+
 /**
  * PUT /api/documents/:id/contact
  * Create or update sender/contact details for an existing document.
@@ -3539,6 +3829,7 @@ export const upsertDocumentContact = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * GET /api/documents/:id/receipts/available
@@ -3621,6 +3912,7 @@ export const getAvailableReceiptsForDocument = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * POST /api/documents/:id/receipts/attach-numbers
@@ -3758,6 +4050,7 @@ export const attachReceiptNumbersToFile = async (req, res, next) => {
   }
 };
 
+
 /**
  * GET /api/documents/:id/receipts
  * List receipt numbers attached to a file (paginated).
@@ -3796,6 +4089,7 @@ export const getDocumentReceipts = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * DELETE /api/documents/:id/receipts/:attachmentId
@@ -3870,6 +4164,7 @@ export const detachDocumentReceipt = async (req, res, next) => {
   }
 };
 
+
 /**
  * GET /api/documents/:id/send-preview
  * Returns Current Green Note preview + Action & Priority dropdown options (e-Office Send Preview).
@@ -3911,6 +4206,7 @@ export const getDocumentSendPreview = async (req, res, next) => {
     next(error);
   }
 };
+
 
 /**
  * Unified GET /api/documents
@@ -4242,6 +4538,7 @@ export const updateDocument = async (req, res, next) => {
   }
 };
 
+
 /**
  * Review (Approve / Reject) whole document by the receiver
  * PATCH /api/documents/:id/review
@@ -4272,12 +4569,6 @@ export const reviewDocument = async (req, res, next) => {
       });
     }
 
-    if (document.status === 'approved') {
-      return res.status(409).json({
-        success: false,
-        message: 'Document has already been approved',
-      });
-    }
     if (['withdrawn', 'archived'].includes(document.status)) {
       return res.status(400).json({
         success: false,
@@ -4287,32 +4578,77 @@ export const reviewDocument = async (req, res, next) => {
 
     const currentUserId = (req.user.id || req.user._id).toString();
 
-    const latestForward = await DocumentForward.findOne({
+    const receivedForward = await DocumentForward.findOne({
       documentId: document._id,
-      status: { $in: ['sent', 'resend', 'receive'] },
+      status: 'receive',
       isDeletedForDept: false,
+      $or: [{ receivedBy: currentUserId }, { targetUserId: currentUserId }],
     })
-      .sort({ forwardedAt: -1, createdAt: -1 })
-      .select('targetUserId forwardedBy status')
+      .sort({ receivedTime: -1, forwardedAt: -1, createdAt: -1 })
+      .select('forwardedBy targetUserId receivedBy reviewStatus')
       .lean();
 
-    const isTargetUser = Boolean(
-      latestForward?.targetUserId &&
-        latestForward.targetUserId.toString() === currentUserId
-    );
-
-    if (!isTargetUser) {
+    if (!receivedForward) {
+      const pendingForward = await DocumentForward.findOne({
+        documentId: document._id,
+        status: { $in: ['sent', 'resend'] },
+        isDeletedForDept: false,
+        $or: [
+          { targetUserId: currentUserId },
+          ...(req.user.departmentId
+            ? [{ targetDepartmentId: req.user.departmentId, targetUserId: null }]
+            : []),
+        ],
+      })
+        .select('_id')
+        .lean();
+      if (pendingForward) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please receive the forwarded document before approving or rejecting it',
+        });
+      }
       return res.status(403).json({
         success: false,
-        message: 'Only the forwarded targetUserId can approve or reject this document',
+        message: 'Only a receiving officer can approve or reject this document',
+      });
+    }
+
+    if (receivedForward.reviewStatus && receivedForward.reviewStatus !== 'pending') {
+      return res.status(409).json({
+        success: false,
+        message: `You have already ${receivedForward.reviewStatus} this document for this forward`,
       });
     }
 
     const now = new Date();
+    const updatedForward = await DocumentForward.findOneAndUpdate(
+      {
+        _id: receivedForward._id,
+        $or: [{ reviewStatus: 'pending' }, { reviewStatus: { $exists: false } }, { reviewStatus: null }],
+      },
+      {
+        $set: {
+          reviewStatus: status,
+          reviewedBy: currentUserId,
+          reviewedAt: now,
+          reviewRemarks: cleanRemarks,
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedForward) {
+      return res.status(409).json({
+        success: false,
+        message: 'This forwarded document step has already been reviewed',
+      });
+    }
+
     const updatedDocument = await Document.findOneAndUpdate(
       {
         _id: document._id,
-        status: { $nin: ['approved', 'withdrawn', 'archived'] },
+        status: { $nin: ['withdrawn', 'archived'] },
       },
       {
         $set: {
@@ -4348,10 +4684,10 @@ export const reviewDocument = async (req, res, next) => {
         notifyTargets.add(document.createdBy.toString());
       }
       if (
-        latestForward?.forwardedBy &&
-        latestForward.forwardedBy.toString() !== currentUserId
+        receivedForward?.forwardedBy &&
+        receivedForward.forwardedBy.toString() !== currentUserId
       ) {
-        notifyTargets.add(latestForward.forwardedBy.toString());
+        notifyTargets.add(receivedForward.forwardedBy.toString());
       }
 
       if (notifyTargets.size > 0) {
@@ -4383,3 +4719,4 @@ export const reviewDocument = async (req, res, next) => {
     next(error);
   }
 };
+
