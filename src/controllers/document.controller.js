@@ -17,6 +17,7 @@ import { Notification } from '../models/notification.model.js';
 import { DOCUMENT_OPTIONS } from '../config/document.options.js';
 import { getDocumentFileCounts } from './document.file.controller.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
+import { sendDocumentForwardNotification } from '../utils/mail.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
@@ -47,48 +48,116 @@ const lockSentDocumentStickies = async (documentId) => {
   });
 };
 
+const resolveForwardRecipient = async ({ targetUser = null, targetUserId = null, targetDepartmentId = null }) => {
+  if (targetUser) {
+    return targetUser;
+  }
+  if (targetUserId) {
+    return User.findById(targetUserId).select('name email employeeId').lean();
+  }
+  if (targetDepartmentId) {
+    return User.findOne({
+      departmentId: targetDepartmentId,
+      role: 'department_admin',
+      isActive: true,
+    })
+      .select('name email employeeId')
+      .lean();
+  }
+  return null;
+};
+
 const notifyForwardRecipients = async ({
   document,
   sender,
-  recipientUserId,
+  recipientUser = null,
+  recipientUserId = null,
   recipientEmpId = '',
   intimateTo = [],
   priority = 'routine',
+  action = '',
+  dueDate = null,
   remarks = '',
+  notifyEmail = false,
+  isReminder = false,
+  resendCount = 0,
 }) => {
   const cleanRemarks = String(remarks || '').trim();
   const notifPriority = toNotificationPriority(priority);
+  const resolvedRecipientId = recipientUser?._id || recipientUser?.id || recipientUserId;
+  const resolvedEmpId = recipientUser?.employeeId || recipientEmpId || '';
+  const intimateIds = parseStringArray(intimateTo).filter((uid) => isValidObjectId(uid));
+
   const targets = new Map();
-  if (recipientUserId) {
-    targets.set(recipientUserId.toString(), { userId: recipientUserId, empId: recipientEmpId });
+  if (resolvedRecipientId) {
+    targets.set(resolvedRecipientId.toString(), { userId: resolvedRecipientId, empId: resolvedEmpId });
   }
-  for (const uid of parseStringArray(intimateTo)) {
-    if (isValidObjectId(uid) && !targets.has(uid.toString())) {
+  for (const uid of intimateIds) {
+    if (!targets.has(uid.toString())) {
       targets.set(uid.toString(), { userId: uid, empId: '' });
     }
   }
-  if (targets.size === 0) return;
 
   const senderId = sender.id || sender._id;
   const senderLabel = sender.name || sender.email;
-  const message = `Document "${document.title}" has been forwarded to you by ${senderLabel}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`;
-  const notifPayloads = [];
-  for (const { userId, empId } of targets.values()) {
-    notifPayloads.push({
-      title: `File Forwarded: ${document.fileNumber || document.title}`,
-      message,
-      fileReferenceNumber: document.fileNumber || '',
-      fileReferenceId: document._id,
-      priority: notifPriority,
-      broadcast: 'specific_user',
-      targetUser: userId,
-      ...(empId ? { targetEmployeeId: empId } : {}),
-      createdBy: senderId,
-      classification: 'Workflow Directive',
-      status: 'active',
-    });
+
+  if (targets.size > 0) {
+    const titlePrefix = isReminder ? 'File Forward Reminder' : 'File Forwarded';
+    const message = isReminder
+      ? `Document "${document.title}" was re-forwarded to you${resendCount ? ` (Attempt #${resendCount})` : ''} by ${senderLabel}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`
+      : `Document "${document.title}" has been forwarded to you by ${senderLabel}.${cleanRemarks ? ` Remarks: ${cleanRemarks}` : ''}`;
+
+    const notifPayloads = [];
+    for (const { userId, empId } of targets.values()) {
+      notifPayloads.push({
+        title: `${titlePrefix}: ${document.fileNumber || document.title}`,
+        message,
+        fileReferenceNumber: document.fileNumber || '',
+        fileReferenceId: document._id,
+        priority: notifPriority,
+        broadcast: 'specific_user',
+        targetUser: userId,
+        ...(empId ? { targetEmployeeId: empId } : {}),
+        createdBy: senderId,
+        classification: 'Workflow Directive',
+        status: 'active',
+      });
+    }
+    await Notification.insertMany(notifPayloads, { ordered: false });
   }
-  await Notification.insertMany(notifPayloads, { ordered: false });
+
+  if (notifyEmail) {
+    let ccEmails = [];
+    if (intimateIds.length > 0 && !isUnmockedOffline(User, 'find')) {
+      const intimateUsers = await User.find({
+        _id: { $in: intimateIds },
+        isActive: true,
+      })
+        .select('email')
+        .lean();
+      ccEmails = intimateUsers.map((u) => u.email).filter(Boolean);
+    }
+
+    const toEmail = recipientUser?.email || ccEmails[0] || '';
+    const extraCc = recipientUser?.email ? ccEmails : ccEmails.slice(1);
+    if (toEmail) {
+      await sendDocumentForwardNotification({
+        toEmail,
+        toName: recipientUser?.name || recipientUser?.email || 'Officer',
+        ccEmails: extraCc,
+        senderName: sender.employeeId ? `${senderLabel} (${sender.employeeId})` : senderLabel,
+        fileNumber: document.fileNumber || document.title || '',
+        subject: document.subject || document.title || '',
+        priority,
+        action,
+        dueDate,
+        remarks: cleanRemarks,
+        isReminder,
+      }).catch((err) => {
+        console.warn('Warning sending document forward email notification:', err.message);
+      });
+    }
+  }
 };
 
 const resolveFileCreationContext = async ({
@@ -1492,10 +1561,10 @@ export const forwardDocument = async (req, res, next) => {
       }
     }
 
-    let finalTargetDeptId = targetDepartmentId;
+    let finalTargetDeptId = targetDepartmentId || null;
     let targetUser = null;
 
-    // If targetUserId is provided, validate user and auto-derive their departmentId
+    // If targetUserId is provided, validate user and auto-derive their departmentId (if applicable)
     if (targetUserId) {
       if (!isValidObjectId(targetUserId)) {
         return res.status(400).json({
@@ -1503,20 +1572,25 @@ export const forwardDocument = async (req, res, next) => {
           message: 'Invalid targetUserId format',
         });
       }
-      targetUser = await User.findById(targetUserId).populate('departmentId', 'name code');
+      targetUser = await User.findById(targetUserId)
+        .populate('departmentId', 'name code')
+        .populate('ministryId', 'name code');
       if (!targetUser) {
         return res.status(404).json({
           success: false,
           message: 'Target user to forward to not found',
         });
       }
-      if (!targetUser.departmentId) {
+      const isDepartmentlessAdmin = ['ministry_admin', 'super_admin'].includes(targetUser.role);
+      if (!targetUser.departmentId && !isDepartmentlessAdmin) {
         return res.status(400).json({
           success: false,
           message: `Target user ${targetUser.name} is not assigned to any department`,
         });
       }
-      finalTargetDeptId = targetUser.departmentId._id || targetUser.departmentId;
+      finalTargetDeptId = targetUser.departmentId
+        ? targetUser.departmentId._id || targetUser.departmentId
+        : null;
 
       const existingUserForward = await DocumentForward.findOne({
         documentId: document._id,
@@ -1554,15 +1628,22 @@ export const forwardDocument = async (req, res, next) => {
       }
     }
 
-    const targetDept = targetUser?.departmentId?.name
-      ? targetUser.departmentId
-      : await Department.findById(finalTargetDeptId);
-    if (!targetDept) {
-      return res.status(404).json({
-        success: false,
-        message: 'Target department to forward to not found',
-      });
+    let targetDept = null;
+    if (finalTargetDeptId) {
+      targetDept = targetUser?.departmentId?.name
+        ? targetUser.departmentId
+        : await Department.findById(finalTargetDeptId);
+      if (!targetDept) {
+        return res.status(404).json({
+          success: false,
+          message: 'Target department to forward to not found',
+        });
+      }
     }
+
+    const targetScopeLabel = targetDept
+      ? targetDept.name
+      : targetUser?.ministryId?.name || (targetUser?.role === 'super_admin' ? 'Super Admin' : 'Ministry Admin');
 
     const chosenPriority = normalizePriority(priority || document.priority || 'routine');
     if (!chosenPriority) {
@@ -1577,7 +1658,7 @@ export const forwardDocument = async (req, res, next) => {
     const forwardRecord = await DocumentForward.create({
       documentId: document._id,
       fromDepartmentId: document.departmentId,
-      targetDepartmentId: finalTargetDeptId,
+      targetDepartmentId: finalTargetDeptId || null,
       targetUserId: targetUserId || null,
       forwardedBy: req.user.id,
       priority: chosenPriority,
@@ -1593,7 +1674,7 @@ export const forwardDocument = async (req, res, next) => {
     });
 
     const targetLabel = targetUser
-      ? `officer '${targetUser.name}' (${targetDept.name})`
+      ? `officer '${targetUser.name}' (${targetScopeLabel})`
       : `'${targetDept.name}' department`;
 
     // Lock green stickies, transfer custody if targetUserId is set, and log/notify when sent
@@ -1615,28 +1696,22 @@ export const forwardDocument = async (req, res, next) => {
 
       // Send Notification to recipient or target department admin
       try {
-        let recipientUserId = targetUserId;
-        let recipientEmpId = targetUser?.employeeId || '';
-        if (!recipientUserId && finalTargetDeptId) {
-          const deptAdmin = await User.findOne({
-            departmentId: finalTargetDeptId,
-            role: 'department_admin',
-            status: 'active',
-          });
-          if (deptAdmin) {
-            recipientUserId = deptAdmin._id;
-            recipientEmpId = deptAdmin.employeeId || '';
-          }
-        }
+        const recipientUser = await resolveForwardRecipient({
+          targetUser,
+          targetUserId,
+          targetDepartmentId: finalTargetDeptId,
+        });
 
         await notifyForwardRecipients({
           document,
           sender: req.user,
-          recipientUserId,
-          recipientEmpId,
+          recipientUser,
           intimateTo: rawIntimateIds,
           priority: chosenPriority,
+          action: normalizedAction,
+          dueDate: parsedDueDate,
           remarks,
+          notifyEmail: parsedNotifyThrough.email,
         });
       } catch (err) {
         console.error('Failed to create forward notification:', err.message);
@@ -1652,10 +1727,10 @@ export const forwardDocument = async (req, res, next) => {
       success: true,
       message:
         initialStatus === 'draft'
-          ? `Document forward saved as draft for ${targetUser ? targetUser.name : targetDept.name}`
+          ? `Document forward saved as draft for ${targetUser ? targetUser.name : targetScopeLabel}`
           : targetUser
-          ? `Document successfully forwarded to ${targetUser.name} (${targetDept.name})`
-          : `Document successfully forwarded to department: ${targetDept.name}`,
+          ? `Document successfully forwarded to ${targetUser.name} (${targetScopeLabel})`
+          : `Document successfully forwarded to department: ${targetScopeLabel}`,
       data: populated || forwardRecord,
     });
   } catch (error) {
@@ -1719,31 +1794,21 @@ export const sendDraftForward = async (req, res, next) => {
 
     // Send Notification to recipient or target department admin
     try {
-      let recipientUserId = forwardRecord.targetUserId;
-      let recipientEmpId = '';
-      if (recipientUserId) {
-        const u = await User.findById(recipientUserId);
-        if (u) recipientEmpId = u.employeeId || '';
-      } else if (forwardRecord.targetDepartmentId) {
-        const deptAdmin = await User.findOne({
-          departmentId: forwardRecord.targetDepartmentId,
-          role: 'department_admin',
-          status: 'active',
-        });
-        if (deptAdmin) {
-          recipientUserId = deptAdmin._id;
-          recipientEmpId = deptAdmin.employeeId || '';
-        }
-      }
+      const recipientUser = await resolveForwardRecipient({
+        targetUserId: forwardRecord.targetUserId,
+        targetDepartmentId: forwardRecord.targetDepartmentId,
+      });
 
       await notifyForwardRecipients({
         document,
         sender: req.user,
-        recipientUserId,
-        recipientEmpId,
+        recipientUser,
         intimateTo: forwardRecord.intimateTo,
         priority: forwardRecord.priority || 'routine',
+        action: forwardRecord.action || '',
+        dueDate: forwardRecord.dueDate || null,
         remarks: forwardRecord.remarks,
+        notifyEmail: Boolean(forwardRecord.notifyThrough?.email),
       });
     } catch (err) {
       console.error('Failed to create forward notification on send:', err.message);
@@ -1790,7 +1855,8 @@ export const resendForward = async (req, res, next) => {
     const isSender = forwardRecord.forwardedBy.toString() === req.user.id.toString();
     const isSenderDeptAdmin =
       req.user.role === 'department_admin' &&
-      req.user.departmentId?.toString() === forwardRecord.fromDepartmentId.toString();
+      Boolean(req.user.departmentId && forwardRecord.fromDepartmentId) &&
+      req.user.departmentId.toString() === forwardRecord.fromDepartmentId.toString();
 
     if (!isSuperAdmin && !isSender && !isSenderDeptAdmin) {
       return res.status(403).json({
@@ -1850,36 +1916,24 @@ export const resendForward = async (req, res, next) => {
 
     // Send Reminder Notification
     try {
-      let recipientUserId = forwardRecord.targetUserId;
-      let recipientEmpId = '';
-      if (recipientUserId) {
-        const u = await User.findById(recipientUserId);
-        if (u) recipientEmpId = u.employeeId || '';
-      } else if (forwardRecord.targetDepartmentId) {
-        const deptAdmin = await User.findOne({
-          departmentId: forwardRecord.targetDepartmentId,
-          role: 'department_admin',
-          status: 'active',
-        });
-        if (deptAdmin) {
-          recipientUserId = deptAdmin._id;
-          recipientEmpId = deptAdmin.employeeId || '';
-        }
-      }
+      const recipientUser = await resolveForwardRecipient({
+        targetUserId: forwardRecord.targetUserId,
+        targetDepartmentId: forwardRecord.targetDepartmentId,
+      });
 
-      if (recipientUserId) {
-        await Notification.create({
-          title: `File Forward Reminder: ${document.fileNumber || document.title}`,
-          message: `Document "${document.title}" was re-forwarded to you (Attempt #${forwardRecord.resendCount}) by ${req.user.name || req.user.email}.${remarks ? ` Remarks: ${remarks}` : ''}`,
-          fileReferenceNumber: document.fileNumber || '',
-          fileReferenceId: document._id,
-          priority: toNotificationPriority(forwardRecord.priority || 'urgent'),
-          broadcast: 'specific_user',
-          targetUser: recipientUserId,
-          targetEmployeeId: recipientEmpId,
-          createdBy: req.user.id,
-          classification: 'Workflow Directive',
-          status: 'active',
+      if (recipientUser || (forwardRecord.intimateTo && forwardRecord.intimateTo.length > 0)) {
+        await notifyForwardRecipients({
+          document,
+          sender: req.user,
+          recipientUser,
+          intimateTo: forwardRecord.intimateTo,
+          priority: forwardRecord.priority || 'urgent',
+          action: forwardRecord.action || '',
+          dueDate: forwardRecord.dueDate || null,
+          remarks: forwardRecord.remarks,
+          notifyEmail: Boolean(forwardRecord.notifyThrough?.email),
+          isReminder: true,
+          resendCount: forwardRecord.resendCount,
         });
       }
     } catch (err) {
@@ -1927,7 +1981,8 @@ export const recallForward = async (req, res, next) => {
     const isSender = forwardRecord.forwardedBy.toString() === req.user.id.toString();
     const isSenderDeptAdmin =
       req.user.role === 'department_admin' &&
-      req.user.departmentId?.toString() === forwardRecord.fromDepartmentId.toString();
+      Boolean(req.user.departmentId && forwardRecord.fromDepartmentId) &&
+      req.user.departmentId.toString() === forwardRecord.fromDepartmentId.toString();
 
     if (!isSuperAdmin && !isSender && !isSenderDeptAdmin) {
       return res.status(403).json({
@@ -2041,10 +2096,12 @@ export const receiveForward = async (req, res, next) => {
       forwardRecord.targetUserId.toString() === req.user.id.toString();
     const isTargetDeptAdmin =
       req.user.role === 'department_admin' &&
-      req.user.departmentId?.toString() === forwardRecord.targetDepartmentId.toString();
+      Boolean(req.user.departmentId && forwardRecord.targetDepartmentId) &&
+      req.user.departmentId.toString() === forwardRecord.targetDepartmentId.toString();
     const isTargetDeptMember =
       !forwardRecord.targetUserId &&
-      req.user.departmentId?.toString() === forwardRecord.targetDepartmentId.toString();
+      Boolean(req.user.departmentId && forwardRecord.targetDepartmentId) &&
+      req.user.departmentId.toString() === forwardRecord.targetDepartmentId.toString();
 
     if (!isSuperAdmin && !isTargetUser && !isTargetDeptAdmin && !isTargetDeptMember) {
       return res.status(403).json({

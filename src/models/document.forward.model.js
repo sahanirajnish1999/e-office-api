@@ -18,7 +18,7 @@ const documentForwardSchema = new mongoose.Schema(
     targetDepartmentId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Department',
-      required: true,
+      default: null,
       index: true,
     },
     targetUserId: {

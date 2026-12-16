@@ -15,6 +15,7 @@ const DOC_PROJECT = {
   status: 1,
   departmentId: 1,
   accessControl: 1,
+  createdBy: 1,
   currentHolderId: 1,
   isDeletedForOriginDept: 1,
 };
@@ -165,12 +166,44 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
   if (!user || !docAgg) return false;
   if (user.role === 'super_admin') return true;
 
-  if (user.role === 'ministry_admin' && user.ministryId) {
-    return docAgg._originDept?.ministryId?.toString() === user.ministryId.toString();
-  }
-
   const userIdStr = (user.id || user._id)?.toString();
   const userDeptStr = user.departmentId ? user.departmentId.toString() : null;
+  const forwards = Array.isArray(docAgg._accessForwards) ? docAgg._accessForwards : docAgg.forwards || [];
+
+  if (user.role === 'ministry_admin') {
+    const userMinistryStr = user.ministryId ? user.ministryId.toString() : null;
+    if (userMinistryStr && docAgg._originDept?.ministryId?.toString() === userMinistryStr) {
+      return true;
+    }
+    if (
+      userIdStr &&
+      (docAgg.createdBy?.toString() === userIdStr || docAgg.currentHolderId?.toString() === userIdStr)
+    ) {
+      return true;
+    }
+    if (
+      userIdStr &&
+      forwards.some(
+        (f) =>
+          f.targetUserId?.toString() === userIdStr &&
+          ['sent', 'resend', 'receive'].includes(f.status) &&
+          !f.isDeletedForDept
+      )
+    ) {
+      return true;
+    }
+    if (
+      userMinistryStr &&
+      forwards.some(
+        (f) =>
+          f.status === 'receive' &&
+          !f.isDeletedForDept &&
+          f.targetDepartmentId?.ministryId?.toString() === userMinistryStr
+      )
+    ) {
+      return true;
+    }
+  }
 
   if (userDeptStr && docAgg.departmentId?.toString() === userDeptStr && !docAgg.isDeletedForOriginDept) {
     if (user.role === 'department_admin') return true;
@@ -178,8 +211,6 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
     if (['general', 'all_employees', 'department_only'].includes(docAccess)) return true;
     if (docAccess === 'restricted' && user.isAuthorizedOfficer) return true;
   }
-
-  const forwards = Array.isArray(docAgg._accessForwards) ? docAgg._accessForwards : docAgg.forwards || [];
 
   if (
     userIdStr &&
@@ -252,7 +283,14 @@ const buildDocumentAccessAndTimelinePipeline = (documentId, user, includeTimelin
         ...buildForwardEntityLookupStages(),
       ]
     : [
-        { $match: { status: 'receive' } },
+        {
+          $match: {
+            status: user?.role === 'ministry_admin' ? { $in: ['sent', 'resend', 'receive'] } : 'receive',
+          },
+        },
+        ...(user?.role === 'ministry_admin'
+          ? lookupSingle('departments', 'targetDepartmentId', 'targetDepartmentId', { _id: 1, ministryId: 1 })
+          : []),
         { $project: { targetUserId: 1, targetDepartmentId: 1, status: 1, accessControl: 1, isDeletedForDept: 1 } },
       ];
 
@@ -311,8 +349,17 @@ export const listDocumentWorkflowStatuses = async (req, res, next) => {
     // Enforce user role scoping inside pipeline when listing across documents
     if (!documentId) {
       if (req.user.role === 'ministry_admin' && req.user.ministryId) {
+        const userObjId = toObjectId(req.user.id || req.user._id);
         pipeline.push(...lookupSingle('departments', '_doc.departmentId', '_originDept', { ministryId: 1 }));
-        pipeline.push({ $match: { '_originDept.ministryId': toObjectId(req.user.ministryId) } });
+        pipeline.push({
+          $match: {
+            $or: [
+              { '_originDept.ministryId': toObjectId(req.user.ministryId) },
+              { targetUserId: userObjId },
+              { forwardedBy: userObjId },
+            ],
+          },
+        });
       } else if (req.user.role === 'department_admin' && req.user.departmentId) {
         const deptObjId = toObjectId(req.user.departmentId);
         pipeline.push({

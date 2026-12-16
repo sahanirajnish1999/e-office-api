@@ -13,6 +13,7 @@ const DEFAULT_TEMPLATE_FILES = {
   signature_otp: 'signature-otp.html',
   kms_share: 'kms-share.html',
   receipt_forward: 'receipt-forward.html',
+  document_forward: 'document-forward.html',
 };
 
 const formatIssuedOn = (date = new Date()) => {
@@ -50,6 +51,7 @@ export const getMailTransporter = async () => {
   if (
     process.env.NODE_ENV === 'test' ||
     process.env.npm_lifecycle_event === 'test' ||
+    process.env.NODE_TEST_CONTEXT ||
     process.execArgv?.includes('--test') ||
     process.argv?.includes('--test')
   ) {
@@ -87,11 +89,12 @@ export const getMailTransporter = async () => {
   return transporter;
 };
 
-export const sendMail = async ({ to, subject, text, html }) => {
+export const sendMail = async ({ to, cc, subject, text, html }) => {
   const mailer = await getMailTransporter();
   const info = await mailer.sendMail({
     from: '"Enterprise Management" <no-reply@example.com>',
     to,
+    ...(cc ? { cc } : {}),
     subject,
     text,
     html,
@@ -218,6 +221,62 @@ export const sendReceiptForwardNotification = async ({
   const text = loaded?.text
     ? renderTemplateString(loaded.text, variables, { escapeHtmlValues: false })
     : `Receipt ${receiptNumber} ("${subject}") forwarded to you by ${senderName}.${remarks ? ` Remarks: ${remarks}` : ''}`;
+
+  return sendMail({
+    to: toEmail,
+    cc: ccEmails.length > 0 ? ccEmails : undefined,
+    subject: mailSubject,
+    text,
+    html,
+  });
+};
+
+export const sendDocumentForwardNotification = async ({
+  toEmail,
+  toName = 'Officer',
+  ccEmails = [],
+  senderName = 'Officer',
+  fileNumber = '',
+  subject = '',
+  priority = '',
+  action = '',
+  dueDate = null,
+  remarks = '',
+  isReminder = false,
+}) => {
+  const normalizedPriority = String(priority || '').trim().toLowerCase();
+  const badgeStyle = PRIORITY_BADGE_STYLES[normalizedPriority] || {
+    color: '#4a5568',
+    bg: '#edf2f7',
+  };
+  const heading = isReminder ? 'Document Forward Reminder' : 'Document Forwarded';
+  const formattedDueDate = dueDate ? formatIssuedOn(new Date(dueDate)) : 'N/A';
+
+  const variables = {
+    heading,
+    'recipient-name': toName,
+    'sender-name': senderName,
+    'file-number': fileNumber,
+    subject,
+    priority: priority || 'N/A',
+    'priority-color': badgeStyle.color,
+    'priority-bg': badgeStyle.bg,
+    action: action || 'N/A',
+    'due-date': formattedDueDate,
+    remarks: remarks || 'N/A',
+    'current-date': formatIssuedOn(),
+  };
+
+  const loaded = loadTemplateForEvent('document_forward');
+  const mailSubject = loaded?.subject
+    ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
+    : `${heading}: ${fileNumber}`;
+  const html = loaded?.html
+    ? renderTemplateString(loaded.html, variables, { escapeHtmlValues: true })
+    : `<p>Document ${fileNumber} ("${subject}") forwarded to you by ${senderName}.</p>`;
+  const text = loaded?.text
+    ? renderTemplateString(loaded.text, variables, { escapeHtmlValues: false })
+    : `Document ${fileNumber} ("${subject}") forwarded to you by ${senderName}.${remarks ? ` Remarks: ${remarks}` : ''}`;
 
   return sendMail({
     to: toEmail,

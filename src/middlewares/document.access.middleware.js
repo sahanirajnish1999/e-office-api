@@ -18,11 +18,18 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
           ? new mongoose.Types.ObjectId(userDeptStr)
           : userDeptStr;
 
+      const isMinistryAdmin = req.user.role === 'ministry_admin';
+      const userMinistryStr = req.user.ministryId ? req.user.ministryId.toString() : null;
+      const userMinistryObjId =
+        userMinistryStr && mongoose.Types.ObjectId.isValid(userMinistryStr)
+          ? new mongoose.Types.ObjectId(userMinistryStr)
+          : null;
+
       // Single-roundtrip aggregation replacing up to 5 sequential DB queries
       const pipeline = [{ $match: { _id: docObjectId } }];
 
       if (req.user.role !== 'super_admin') {
-        if (req.user.role === 'ministry_admin' && req.user.ministryId) {
+        if (isMinistryAdmin && userMinistryObjId) {
           pipeline.push({
             $lookup: {
               from: 'departments',
@@ -34,36 +41,91 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
           });
         }
 
-        const forwardOrClauses = [];
-        if (userObjectId) forwardOrClauses.push({ targetUserId: userObjectId });
-        if (userDeptObjectId) forwardOrClauses.push({ targetDepartmentId: userDeptObjectId });
+        if (isMinistryAdmin && (userObjectId || userMinistryObjId)) {
+          const fwdPipeline = [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                status: { $in: ['sent', 'resend', 'receive'] },
+                isDeletedForDept: false,
+                ...(userMinistryObjId ? {} : { targetUserId: userObjectId }),
+              },
+            },
+          ];
 
-        if (forwardOrClauses.length > 0) {
+          if (userMinistryObjId) {
+            fwdPipeline.push(
+              {
+                $lookup: {
+                  from: 'departments',
+                  localField: 'targetDepartmentId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { ministryId: 1 } }],
+                  as: '_targetDept',
+                },
+              },
+              {
+                $match: {
+                  $or: [
+                    ...(userObjectId ? [{ targetUserId: userObjectId }] : []),
+                    { status: 'receive', '_targetDept.ministryId': userMinistryObjId },
+                  ],
+                },
+              }
+            );
+          }
+
+          fwdPipeline.push({
+            $project: {
+              targetUserId: 1,
+              targetDepartmentId: 1,
+              status: 1,
+              accessControl: 1,
+              targetAudience: 1,
+              _targetDept: 1,
+            },
+          });
+
           pipeline.push({
             $lookup: {
               from: 'documentforwards',
               let: { docId: '$_id' },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: { $eq: ['$documentId', '$$docId'] },
-                    status: 'receive',
-                    isDeletedForDept: false,
-                    $or: forwardOrClauses,
-                  },
-                },
-                {
-                  $project: {
-                    targetUserId: 1,
-                    targetDepartmentId: 1,
-                    accessControl: 1,
-                    targetAudience: 1,
-                  },
-                },
-              ],
+              pipeline: fwdPipeline,
               as: '_accessForwards',
             },
           });
+        } else {
+          const forwardOrClauses = [];
+          if (userObjectId) forwardOrClauses.push({ targetUserId: userObjectId });
+          if (userDeptObjectId) forwardOrClauses.push({ targetDepartmentId: userDeptObjectId });
+
+          if (forwardOrClauses.length > 0) {
+            pipeline.push({
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      status: 'receive',
+                      isDeletedForDept: false,
+                      $or: forwardOrClauses,
+                    },
+                  },
+                  {
+                    $project: {
+                      targetUserId: 1,
+                      targetDepartmentId: 1,
+                      accessControl: 1,
+                      targetAudience: 1,
+                    },
+                  },
+                ],
+                as: '_accessForwards',
+              },
+            });
+          }
         }
 
         if (userObjectId) {
@@ -118,10 +180,35 @@ export const checkDocumentAccess = (requiredPermission = 'canView') => {
         return next();
       }
 
-      // Ministry Admin has access to all documents belonging to departments within their ministry
-      if (req.user.role === 'ministry_admin' && req.user.ministryId) {
-        const dept = _originDept[0];
-        if (dept && dept.ministryId?.toString() === req.user.ministryId.toString()) {
+      // Ministry Admin has access to documents in their ministry (origin or received forward),
+      // documents they created/hold, or documents forwarded directly to them
+      if (isMinistryAdmin) {
+        const originDept = _originDept[0];
+        const isOriginMinistryMatch =
+          Boolean(userMinistryStr && originDept?.ministryId) &&
+          originDept.ministryId.toString() === userMinistryStr;
+        const isCreatorOrHolder =
+          Boolean(userIdStr) &&
+          (document.createdBy?.toString() === userIdStr ||
+            document.currentHolderId?.toString() === userIdStr);
+        const isDirectForwardTarget =
+          Boolean(userIdStr) &&
+          _accessForwards.some((f) => f.targetUserId && f.targetUserId.toString() === userIdStr);
+        const isForwardedMinistryMatch =
+          Boolean(userMinistryStr) &&
+          _accessForwards.some(
+            (f) =>
+              f.status === 'receive' &&
+              f._targetDept?.[0]?.ministryId &&
+              f._targetDept[0].ministryId.toString() === userMinistryStr
+          );
+
+        if (
+          isOriginMinistryMatch ||
+          isCreatorOrHolder ||
+          isDirectForwardTarget ||
+          isForwardedMinistryMatch
+        ) {
           req.document = document;
           req.userPermission = {
             canView: true,

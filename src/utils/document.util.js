@@ -277,7 +277,32 @@ export const buildDocumentScopePipelineStages = ({
           as: '_ministryDept',
         },
       },
-      { $match: { '_ministryDept.0': { $exists: true } } }
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                targetUserId: userObjId,
+                isDeletedForDept: false,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_roleFwd',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { '_ministryDept.0': { $exists: true } },
+            { '_roleFwd.0': { $exists: true } },
+          ],
+        },
+      }
     );
   } else if (user?.role === 'department_admin') {
     stages.push(
