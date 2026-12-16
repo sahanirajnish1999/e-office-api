@@ -9,6 +9,7 @@ import { DocumentPermission } from '../models/document.permission.model.js';
 import { Department } from '../models/department.model.js';
 import { User } from '../models/user.model.js';
 import { Notification } from '../models/notification.model.js';
+import { sendReceiptForwardNotification } from '../utils/mail.util.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { moveToDocumentFolder } from '../utils/file.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
@@ -27,10 +28,13 @@ import {
 const toNotificationPriority = (p) =>
   ['routine', 'urgent', 'immediate'].includes(p) ? p : 'urgent';
 
-const resolveCcUsers = async (rawCc, excludeUserId = null) => {
-  const ccList = parseStringArray(rawCc).filter(
-    (uid) => !excludeUserId || uid.toString() !== excludeUserId.toString()
+const resolveCcUsers = async (rawCc, excludeUserIds = []) => {
+  const excludedSet = new Set(
+    (Array.isArray(excludeUserIds) ? excludeUserIds : [excludeUserIds])
+      .filter(Boolean)
+      .map((id) => id.toString())
   );
+  const ccList = parseStringArray(rawCc).filter((uid) => !excludedSet.has(uid.toString()));
   if (ccList.length === 0) {
     return { users: [], userIds: [] };
   }
@@ -534,13 +538,31 @@ const getInboxScopedReceipts = (req, res, pagination) =>
       isArchived: false,
     },
     sortField: 'deliveredAt',
-    receiptStatusFilter: { $in: ['inbox', 'sent'] },
+    receiptStatusFilter: { $ne: 'closed' },
     groupFields: {
       deliveryType: { $first: '$deliveryType' },
       deliveredAt: { $first: '$deliveredAt' },
     },
     mergeFields: { deliveryType: '$deliveryType', _timelineAt: '$deliveredAt' },
     projectionExtra: { deliveryType: 1, arrivedAt: '$_timelineAt' },
+    ...pagination,
+  });
+
+const getClosedScopedReceipts = (req, res, pagination) =>
+  runTimelineReceiptAggregation(req, res, {
+    model: ReceiptInboxItem,
+    initialMatch: {
+      recipientUserId: toObjId(req.user.id || req.user._id),
+      isRecalled: false,
+      isArchived: true,
+    },
+    sortField: 'archivedAt',
+    groupFields: {
+      deliveryType: { $first: '$deliveryType' },
+      archivedAt: { $first: '$archivedAt' },
+    },
+    mergeFields: { deliveryType: '$deliveryType', _timelineAt: '$archivedAt' },
+    projectionExtra: { deliveryType: 1, closedAt: '$_timelineAt' },
     ...pagination,
   });
 
@@ -568,10 +590,10 @@ const getUserScopedReceipts = async (req, res) => {
 
   // 1. Validate optional workflow scope
   const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
-  if (cleanScope && !['inbox', 'created', 'sent'].includes(cleanScope)) {
+  if (cleanScope && !['inbox', 'created', 'sent', 'closed'].includes(cleanScope)) {
     return res.status(400).json({
       success: false,
-      message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent'",
+      message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent', 'closed'",
     });
   }
 
@@ -580,6 +602,9 @@ const getUserScopedReceipts = async (req, res) => {
   }
   if (cleanScope === 'sent') {
     return getSentScopedReceipts(req, res, { page, pageSize, skip });
+  }
+  if (cleanScope === 'closed') {
+    return getClosedScopedReceipts(req, res, { page, pageSize, skip });
   }
 
   // 2. Build base MongoDB filter for the requested workflow scope
@@ -703,18 +728,20 @@ const getAdminScopedReceipts = async (req, res) => {
   const postStages = [];
 
   const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
-  if (cleanScope && !['inbox', 'created', 'sent'].includes(cleanScope)) {
+  if (cleanScope && !['inbox', 'created', 'sent', 'closed'].includes(cleanScope)) {
     return res.status(400).json({
       success: false,
-      message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent'",
+      message: "Invalid scope. Allowed values: 'inbox', 'created', 'sent', 'closed'",
     });
   }
   if (cleanScope === 'inbox') {
-    filter.status = 'inbox'
+    filter.status = 'inbox';
   } else if (cleanScope === 'sent') {
     filter.status = 'sent';
   } else if (cleanScope === 'created') {
     filter.status = 'created';
+  } else if (cleanScope === 'closed') {
+    filter.status = 'closed';
   }
 
   // 2. Apply role-based organizational boundaries
@@ -1015,8 +1042,9 @@ export const getReceipts = async (req, res, next) => {
 /**
  * GET /api/receipts/forward-options
  * Lightweight paginated list of receipts available for the authenticated user to forward.
- * Includes inbox receipts held by the user, unforwarded created receipts, and receipts
- * recalled by the user; excludes forwarded, CC-only, attached, and closed receipts.
+ * Matches forwardReceipt & getInboxScopedReceipts rules: includes inbox (TO), attached
+ * receipts held by the user, unforwarded created receipts, and receipts recalled by the user;
+ * excludes forwarded, CC-only, and closed receipts.
  */
 export const getForwardableReceiptOptions = async (req, res, next) => {
   try {
@@ -1026,7 +1054,7 @@ export const getForwardableReceiptOptions = async (req, res, next) => {
     const userObjId = toObjId(userId);
 
     const matchStage = {
-      status: { $in: ['created', 'inbox', 'sent'] },
+      status: { $ne: 'closed' },
       $or: [
         { currentHolderId: userObjId },
         { currentHolderId: null, status: 'created', createdBy: userObjId },
@@ -1118,8 +1146,10 @@ export const forwardReceipt = async (req, res, next) => {
       }
     }
 
+    const userId = req.user.id || req.user._id;
+    const userObjId = toObjId(userId);
     const rawCc = cc !== undefined ? cc : ccUsers !== undefined ? ccUsers : ccUserIds;
-    const ccResult = await resolveCcUsers(rawCc, targetUserId);
+    const ccResult = await resolveCcUsers(rawCc, [targetUserId, userId]);
     if (ccResult.errorStatus) {
       return res.status(ccResult.errorStatus).json({
         success: false,
@@ -1142,8 +1172,6 @@ export const forwardReceipt = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Closed receipt cannot be forwarded' });
     }
 
-    const userId = req.user.id || req.user._id;
-    const userObjId = toObjId(userId);
     if (targetUserId.toString() === userId.toString()) {
       return res.status(400).json({
         success: false,
@@ -1209,8 +1237,8 @@ export const forwardReceipt = async (req, res, next) => {
     const now = new Date();
     const cleanAction = String(action || '').trim();
     const parsedNotifyThrough = {
-      email: Boolean(notifyThrough?.email),
-      sms: Boolean(notifyThrough?.sms),
+      email: Boolean(notifyThrough?.email ?? req.body?.notifyEmail),
+      sms: Boolean(notifyThrough?.sms ?? req.body?.notifySms),
     };
 
     let movement = null;
@@ -1306,6 +1334,25 @@ export const forwardReceipt = async (req, res, next) => {
     await Notification.insertMany(notifPayloads, { ordered: false }).catch((err) =>
       console.warn('Warning creating receipt forward notifications:', err.message)
     );
+
+    if (parsedNotifyThrough.email && targetUser.email) {
+      const ccEmails = ccResult.users.map((u) => u.email).filter(Boolean);
+      const senderDisplayName = req.user.employeeId
+        ? `${senderName}(${req.user.employeeId})`
+        : senderName;
+      await sendReceiptForwardNotification({
+        toEmail: targetUser.email,
+        toName: targetUser.name || targetUser.email,
+        ccEmails,
+        senderName: senderDisplayName,
+        receiptNumber: receipt.receiptNumber,
+        subject: receipt.subject,
+        priority: chosenPriority,
+        remarks: cleanRemarks,
+      }).catch((err) =>
+        console.warn('Warning sending receipt forward email notification:', err.message)
+      );
+    }
 
     const responseData = updatedReceipt.toObject ? updatedReceipt.toObject() : { ...updatedReceipt };
     if (movement) {
@@ -1515,11 +1562,45 @@ export const closeReceipt = async (req, res, next) => {
       });
     }
 
+    const now = new Date();
     receipt.status = 'closed';
     if (remarks) {
       receipt.remarks = String(remarks).trim();
     }
     await receipt.save();
+
+    if (!isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
+      const archiveResult = await ReceiptInboxItem.updateMany(
+        {
+          receiptId: receipt._id,
+          recipientUserId: toObjId(userId),
+          deliveryType: 'TO',
+          isArchived: false,
+          isRecalled: false,
+        },
+        { $set: { isArchived: true, archivedAt: now } }
+      ).catch(() => null);
+
+      if (
+        archiveResult &&
+        archiveResult.matchedCount === 0 &&
+        !isUnmockedOffline(ReceiptInboxItem, 'create')
+      ) {
+        await ReceiptInboxItem.create({
+          receiptId: receipt._id,
+          movementId: null,
+          recipientUserId: toObjId(userId),
+          senderUserId: receipt.createdBy || toObjId(userId),
+          deliveryType: 'TO',
+          isRead: true,
+          readAt: now,
+          isArchived: true,
+          archivedAt: now,
+          isRecalled: false,
+          deliveredAt: receipt.createdAt || now,
+        }).catch(() => null);
+      }
+    }
 
     res.status(200).json({
       success: true,
@@ -1619,11 +1700,8 @@ export const recallReceiptForward = async (req, res, next) => {
     movement.remarks = cleanRemarks;
     await movement.save();
 
-    if (!isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
-      await ReceiptInboxItem.updateMany(
-        { movementId: movement._id, isRecalled: false },
-        { $set: { isRecalled: true, recalledAt } }
-      ).catch(() => null);
+    if (!isUnmockedOffline(ReceiptInboxItem, 'deleteMany')) {
+      await ReceiptInboxItem.deleteMany({ movementId: movement._id }).catch(() => null);
     }
 
     if (!isUnmockedOffline(ReceiptInboxItem, 'findOneAndUpdate')) {

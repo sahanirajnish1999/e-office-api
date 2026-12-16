@@ -1,0 +1,15 @@
+<div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
+  <div style="background-color: #1a365d; color: #ffffff; padding: 20px; text-align: center;">
+    <h2 style="margin: 0;">Receipt Forwarded: {{receipt-number}}</h2>
+  </div>
+  <div style="padding: 24px;">
+    <p>Dear {{recipient-name}},</p>
+    <p>Receipt <strong>{{receipt-number}}</strong> (<em>{{subject}}</em>) has been forwarded to you by <strong>{{sender-name}}</strong>.</p>
+    <p>
+      <strong>Priority:</strong>
+      <span style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; text-transform: uppercase; color: {{priority-color}}; background-color: {{priority-bg}};">{{priority}}</span>
+    </p>
+    <p><strong>Remarks:</strong> {{remarks}}</p>
+    <p style="font-size: 12px; color: #a0aec0;">Forwarded on: {{current-date}}</p>
+  </div>
+</div>

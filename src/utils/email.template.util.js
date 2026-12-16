@@ -146,6 +146,9 @@ export const extractPlaceholders = (content = '') => {
  */
 export const renderTemplateString = (template = '', variables = {}, { escapeHtmlValues = true } = {}) => {
   const formattedDate = new Date().toLocaleDateString('en-GB', {
+    minute:'2-digit',
+    hour:'2-digit',
+    hour12:true,
     day: '2-digit',
     month: 'short',
     year: 'numeric',

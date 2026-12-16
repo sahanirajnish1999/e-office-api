@@ -11,6 +11,21 @@ const DEFAULT_TEMPLATE_FILES = {
   password_reset: 'password-reset.html',
   email_change: 'email-change.html',
   signature_otp: 'signature-otp.html',
+  kms_share: 'kms-share.html',
+  receipt_forward: 'receipt-forward.html',
+};
+
+const formatIssuedOn = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).formatToParts(date);
+  const get = (type) => parts.find((p) => p.type === type)?.value || '';
+  return `${get('day')} ${get('month')} ${get('year')}, ${get('hour')}:${get('minute')}${get('dayPeriod').toUpperCase()}`;
 };
 
 const loadTemplateForEvent = (eventKey) => {
@@ -159,6 +174,60 @@ export const sendEmailChangeNotification = async (
   return sendMail({ to: recipientEmail, subject, text, html });
 };
 
+const PRIORITY_BADGE_STYLES = {
+  immediate: { color: '#c53030', bg: '#fff5f5' },
+  urgent: { color: '#c05621', bg: '#fffaf0' },
+  routine: { color: '#2b6cb0', bg: '#ebf8ff' },
+};
+
+export const sendReceiptForwardNotification = async ({
+  toEmail,
+  toName = 'Officer',
+  ccEmails = [],
+  senderName = 'Officer',
+  receiptNumber = '',
+  subject = '',
+  priority = '',
+  remarks = '',
+}) => {
+  const normalizedPriority = String(priority || '').trim().toLowerCase();
+  const badgeStyle = PRIORITY_BADGE_STYLES[normalizedPriority] || {
+    color: '#4a5568',
+    bg: '#edf2f7',
+  };
+
+  const variables = {
+    'recipient-name': toName,
+    'sender-name': senderName,
+    'receipt-number': receiptNumber,
+    subject,
+    priority: priority || 'N/A',
+    'priority-color': badgeStyle.color,
+    'priority-bg': badgeStyle.bg,
+    remarks: remarks || 'N/A',
+    'current-date': formatIssuedOn(),
+  };
+
+  const loaded = loadTemplateForEvent('receipt_forward');
+  const mailSubject = loaded?.subject
+    ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
+    : `Receipt Forwarded: ${receiptNumber}`;
+  const html = loaded?.html
+    ? renderTemplateString(loaded.html, variables, { escapeHtmlValues: true })
+    : `<p>Receipt ${receiptNumber} ("${subject}") forwarded to you by ${senderName}.</p>`;
+  const text = loaded?.text
+    ? renderTemplateString(loaded.text, variables, { escapeHtmlValues: false })
+    : `Receipt ${receiptNumber} ("${subject}") forwarded to you by ${senderName}.${remarks ? ` Remarks: ${remarks}` : ''}`;
+
+  return sendMail({
+    to: toEmail,
+    cc: ccEmails.length > 0 ? ccEmails : undefined,
+    subject: mailSubject,
+    text,
+    html,
+  });
+};
+
 /**
  * Send welcome account creation email with login credentials
  */
@@ -228,4 +297,41 @@ export const sendSignatureOtpEmail = async (
     : `Your OTP to digitally sign the document "${documentTitle}" is: ${otp}. This code is valid for 10 minutes.\nIf you did not request this signature, please ignore this email.`;
 
   return sendMail({ to: email, subject, text, html });
+};
+
+/**
+ * Send KMS document/folder share notification email
+ */
+export const sendKmsShareEmail = async ({
+  to,
+  targetType = 'Document',
+  targetTitle = '',
+  permissions = 'View',
+  repository = 'Central Repository',
+  sharedBy = 'KMS User',
+}) => {
+  const targetLabel = targetTitle || targetType;
+  const targetTypeLower = targetType.toLowerCase();
+  const variables = {
+    'target-type': targetType,
+    'target-type-lower': targetTypeLower,
+    'target-title': targetLabel,
+    permissions,
+    repository,
+    'shared-by': sharedBy,
+    'current-date': formatIssuedOn(),
+  };
+
+  const loaded = loadTemplateForEvent('kms_share');
+  const subject = loaded?.subject
+    ? renderTemplateString(loaded.subject, variables, { escapeHtmlValues: false })
+    : `KMS ${targetType} shared with you: ${targetLabel}`;
+  const html = loaded?.html
+    ? renderTemplateString(loaded.html, variables, { escapeHtmlValues: true })
+    : '';
+  const text = loaded?.text
+    ? renderTemplateString(loaded.text, variables, { escapeHtmlValues: false })
+    : `${sharedBy} has shared a ${targetTypeLower} ("${targetLabel}") with you in KMS (${repository}). Permissions: ${permissions}.`;
+
+  return sendMail({ to, subject, text, html });
 };
