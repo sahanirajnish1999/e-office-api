@@ -7,7 +7,7 @@ import { isValidObjectId } from '../utils/validator.util.js';
 export const VALID_WORKFLOW_STATUSES = ['draft', 'sent', 'resend', 'receive', 'recalled'];
 
 const USER_PROJECT = { _id: 1, name: 1, employeeId: 1, designation: 1, email: 1 };
-const DEPT_PROJECT = { _id: 1, name: 1, code: 1 };
+const DEPT_PROJECT = { _id: 1, name: 1, code: 1, ministryId: 1 };
 const DOC_PROJECT = {
   _id: 1,
   title: 1,
@@ -159,6 +159,8 @@ const formatForwardWorkflowItem = (fwd, isCurrentOverride = undefined) => {
   };
 };
 
+const getIdStr = (val) => (val && typeof val === 'object' && val._id ? val._id : val)?.toString() || null;
+
 /**
  * Evaluate document view access synchronously using fields gathered in a single Document aggregation.
  */
@@ -170,22 +172,25 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
   const userDeptStr = user.departmentId ? user.departmentId.toString() : null;
   const forwards = Array.isArray(docAgg._accessForwards) ? docAgg._accessForwards : docAgg.forwards || [];
 
+  if (
+    userIdStr &&
+    (getIdStr(docAgg.createdBy) === userIdStr || getIdStr(docAgg.currentHolderId) === userIdStr)
+  ) {
+    return true;
+  }
+
   if (user.role === 'ministry_admin') {
     const userMinistryStr = user.ministryId ? user.ministryId.toString() : null;
-    if (userMinistryStr && docAgg._originDept?.ministryId?.toString() === userMinistryStr) {
-      return true;
-    }
-    if (
-      userIdStr &&
-      (docAgg.createdBy?.toString() === userIdStr || docAgg.currentHolderId?.toString() === userIdStr)
-    ) {
+    if (userMinistryStr && getIdStr(docAgg._originDept?.ministryId) === userMinistryStr) {
       return true;
     }
     if (
       userIdStr &&
       forwards.some(
         (f) =>
-          f.targetUserId?.toString() === userIdStr &&
+          (getIdStr(f.targetUserId) === userIdStr ||
+            getIdStr(f.forwardedBy) === userIdStr ||
+            getIdStr(f.receivedBy) === userIdStr) &&
           ['sent', 'resend', 'receive'].includes(f.status) &&
           !f.isDeletedForDept
       )
@@ -198,14 +203,14 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
         (f) =>
           f.status === 'receive' &&
           !f.isDeletedForDept &&
-          f.targetDepartmentId?.ministryId?.toString() === userMinistryStr
+          getIdStr(f.targetDepartmentId?.ministryId) === userMinistryStr
       )
     ) {
       return true;
     }
   }
 
-  if (userDeptStr && docAgg.departmentId?.toString() === userDeptStr && !docAgg.isDeletedForOriginDept) {
+  if (userDeptStr && getIdStr(docAgg.departmentId) === userDeptStr && !docAgg.isDeletedForOriginDept) {
     if (user.role === 'department_admin') return true;
     const docAccess = docAgg.accessControl || docAgg.targetAudience;
     if (['general', 'all_employees', 'department_only'].includes(docAccess)) return true;
@@ -215,7 +220,12 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
   if (
     userIdStr &&
     forwards.some(
-      (f) => f.targetUserId?.toString() === userIdStr && f.status === 'receive' && !f.isDeletedForDept
+      (f) =>
+        (getIdStr(f.targetUserId) === userIdStr ||
+          getIdStr(f.receivedBy) === userIdStr ||
+          getIdStr(f.forwardedBy) === userIdStr) &&
+        ['sent', 'resend', 'receive'].includes(f.status) &&
+        !f.isDeletedForDept
     )
   ) {
     return true;
@@ -223,7 +233,7 @@ const hasDocumentAccessFromAgg = (user, docAgg) => {
 
   if (userDeptStr) {
     const deptForward = forwards.find(
-      (f) => f.targetDepartmentId?.toString() === userDeptStr && f.status === 'receive' && !f.isDeletedForDept
+      (f) => getIdStr(f.targetDepartmentId) === userDeptStr && f.status === 'receive' && !f.isDeletedForDept
     );
     if (deptForward) {
       if (user.role === 'department_admin') return true;
