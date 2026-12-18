@@ -5,6 +5,7 @@ import { Document } from '../models/document.model.js';
 import { moveToDocumentFolder } from '../utils/file.util.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
+import { PENDING_REVIEW_FILTER } from '../utils/document.util.js';
 
 /**
  * Upload and attach a file to a document
@@ -389,13 +390,114 @@ export const getDocumentFileCounts = async (req, res, next) => {
       });
     }
 
-    const [result] = await DocumentFile.aggregate([
+    const userId = req.user.id || req.user._id;
+    const userObjId = mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : userId;
+
+    const [docMetrics] = await Document.aggregate([
+      { $match: { status: { $ne: 'withdrawn' } } },
       {
         $facet: {
-          totalFiles:    [{ $count: 'count' }],
-          approvedFiles: [{ $match: { status: 'approve'  } }, { $count: 'count' }],
-          pendingFiles:  [{ $match: { status: 'pending'  } }, { $count: 'count' }],
-          rejectedFiles: [{ $match: { status: 'reject'   } }, { $count: 'count' }],
+          totalAccessibleFiles: [{ $count: 'count' }],
+          totalCreatedFiles: [
+            { $match: { createdBy: userObjId } },
+            {
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      status: { $in: ['sent', 'resend', 'receive'] },
+                      isDeletedForDept: false,
+                    },
+                  },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_createdSentFwds',
+              },
+            },
+            { $match: { '_createdSentFwds.0': { $exists: false } } },
+            { $count: 'count' },
+          ],
+          totalPendingUrgentFiles: [
+            { $match: { status: { $nin: ['withdrawn', 'archived'] } } },
+            {
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      status: { $in: ['sent', 'resend', 'receive'] },
+                      isDeletedForDept: false,
+                      $and: [
+                        { priority: { $in: ['urgent', 'immediate', 'most_immediate'] } },
+                        PENDING_REVIEW_FILTER,
+                      ],
+                    },
+                  },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_pendingUrgentFwds',
+              },
+            },
+            { $match: { '_pendingUrgentFwds.0': { $exists: true } } },
+            { $count: 'count' },
+          ],
+          totalPendingApprovalFiles: [
+            { $match: { status: { $nin: ['withdrawn', 'archived'] } } },
+            {
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      status: { $in: ['sent', 'resend', 'receive'] },
+                      isDeletedForDept: false,
+                      ...PENDING_REVIEW_FILTER,
+                    },
+                  },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_pendingApprovalFwds',
+              },
+            },
+            { $match: { '_pendingApprovalFwds.0': { $exists: true } } },
+            { $count: 'count' },
+          ],
+          totalApprovedfiles: [
+            {
+              $lookup: {
+                from: 'documentforwards',
+                let: { docId: '$_id' },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ['$documentId', '$$docId'] },
+                      status: 'receive',
+                      isDeletedForDept: false,
+                      reviewStatus: 'approved',
+                      reviewedBy: userObjId,
+                    },
+                  },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_approvedFwds',
+              },
+            },
+            { $match: { '_approvedFwds.0': { $exists: true } } },
+            { $count: 'count' },
+          ],
         },
       },
     ]);
@@ -403,10 +505,11 @@ export const getDocumentFileCounts = async (req, res, next) => {
     res.status(200).json({
       success: true,
       data: {
-        totalFiles:    result?.totalFiles?.[0]?.count    ?? 0,
-        approvedFiles: result?.approvedFiles?.[0]?.count ?? 0,
-        pendingFiles:  result?.pendingFiles?.[0]?.count  ?? 0,
-        rejectedFiles: result?.rejectedFiles?.[0]?.count ?? 0,
+        totalFiles: docMetrics?.totalAccessibleFiles?.[0]?.count ?? 0,
+        createdFiles: docMetrics?.totalCreatedFiles?.[0]?.count ?? 0,
+        pendingUrgentFiles: docMetrics?.totalPendingUrgentFiles?.[0]?.count ?? 0,
+        pendingFiles: docMetrics?.totalPendingApprovalFiles?.[0]?.count ?? 0,
+        approvedFiles: docMetrics?.totalApprovedfiles?.[0]?.count ?? 0,
       },
     });
   } catch (error) {
