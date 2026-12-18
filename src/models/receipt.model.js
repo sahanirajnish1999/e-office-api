@@ -194,7 +194,10 @@ receiptSchema.virtual('movements', {
   foreignField: 'receiptId',
 });
 
-receiptSchema.index({ receiptNumber: 'text', compNo: 'text', subject: 'text', number: 'text' });
+receiptSchema.index(
+  { receiptNumber: 'text', compNo: 'text', subject: 'text', number: 'text' },
+  { language_override: 'textLanguageOverride' }
+);
 receiptSchema.index({ departmentId: 1, status: 1, diaryDate: -1 });
 receiptSchema.index({ attachedToFileId: 1, attachedOn: -1 });
 
