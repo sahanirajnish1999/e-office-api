@@ -2,7 +2,6 @@ import { Router } from 'express';
 import {
   createDocument,
   updateDocument,
-  searchAndListDocuments,
   getDocumentById,
   updatePermissions,
   listDocumentPermissions,
@@ -21,7 +20,6 @@ import {
   departmentDelete,
   permanentDelete,
   getDocumentLogs,
-  getAllDocumentLogs,
   getMyDocumentCounts,
   searchAndListDocumentsAlphabetical,
   archiveDocument,
@@ -59,7 +57,6 @@ import {
   uploadDocumentFile,
   getDocumentFiles,
   getDocumentFileById,
-  getDocumentFileCounts,
   reviewDocumentFile,
   deleteDocumentFile,
 } from '../controllers/document.file.controller.js';
@@ -132,7 +129,12 @@ router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts)
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
 router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments);
 router.get('/forward/pending-receipt', getPendingReceiptForwards);
-router.get('/:id', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentById);
+router.get(
+  '/:id',
+  checkPermission('canViewMyFiles'),
+  checkDocumentAccess('canView', { allowPendingReceiver: true }),
+  getDocumentById
+);
 router.put('/:id/contact', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), upsertDocumentContact);
 router.get('/:id/logs', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentLogs);
 

@@ -691,6 +691,7 @@ export const searchAndListDocuments = async (req, res, next) => {
   try {
     const {
       scope,
+      status,
       departmentId,
       search,
       subject,
@@ -712,6 +713,15 @@ export const searchAndListDocuments = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created'",
+      });
+    }
+
+    const cleanStatus = status !== undefined ? String(status).trim().toLowerCase() : '';
+    const normalizedStatus = cleanStatus === 'under_review' ? 'pending' : cleanStatus;
+    if (normalizedStatus && !['approved', 'rejected', 'pending'].includes(normalizedStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid status. Allowed values: 'approved', 'rejected', 'pending', 'under_review', 'archived'",
       });
     }
 
@@ -805,11 +815,47 @@ export const searchAndListDocuments = async (req, res, next) => {
     const userDeptId = req.user?.departmentId;
     const userDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
 
+    const isDecisionStatus = normalizedStatus === 'approved' || normalizedStatus === 'rejected';
+    const reviewUserLookupStages = isDecisionStatus
+      ? [
+          { $unwind: { path: '$_userReviewFilterFwd', preserveNullAndEmptyArrays: true } },
+          {
+            $lookup: {
+              from: 'users',
+              localField: '_userReviewFilterFwd.reviewedBy',
+              foreignField: '_id',
+              pipeline: [{ $project: { _id: 1, name: 1, employeeId: 1 } }],
+              as: '_reviewedByUser',
+            },
+          },
+          { $unwind: { path: '$_reviewedByUser', preserveNullAndEmptyArrays: true } },
+        ]
+      : [];
+    const reviewDecisionProjection =
+      normalizedStatus === 'approved'
+        ? {
+            approvedAt: '$_userReviewFilterFwd.reviewedAt',
+            approvedBy: '$_reviewedByUser',
+            sendAT: '$_userReviewFilterFwd.sentAt',
+          }
+        : normalizedStatus === 'rejected'
+        ? {
+            rejectedAt: '$_userReviewFilterFwd.reviewedAt',
+            rejectedBy: '$_reviewedByUser',
+            sendAT: '$_userReviewFilterFwd.sentAt',
+          }
+        : {};
+
     if (cleanScope === 'sent') {
       const sentMatch = {
         forwardedBy: userObjId,
         status: { $in: ['sent', 'resend', 'receive'] },
         isDeletedForDept: false,
+        ...(normalizedStatus === 'pending'
+          ? PENDING_REVIEW_FILTER
+          : normalizedStatus
+          ? { reviewStatus: normalizedStatus }
+          : {}),
       };
       const sentSort =
         sortAlphabetical === 'true' || sortAlphabetical === 'asc'
@@ -885,6 +931,20 @@ export const searchAndListDocuments = async (req, res, next) => {
                     { $unwind: { path: '$_docCreatedBy', preserveNullAndEmptyArrays: true } },
                   ]
                 : []),
+              ...(isDecisionStatus
+                ? [
+                    {
+                      $lookup: {
+                        from: 'users',
+                        localField: 'reviewedBy',
+                        foreignField: '_id',
+                        pipeline: [{ $project: { _id: 1, name: 1, employeeId: 1 } }],
+                        as: '_reviewedByUser',
+                      },
+                    },
+                    { $unwind: { path: '$_reviewedByUser', preserveNullAndEmptyArrays: true } },
+                  ]
+                : []),
               {
                 $project: {
                   _id: '$_doc._id',
@@ -904,6 +964,11 @@ export const searchAndListDocuments = async (req, res, next) => {
                   sendAT: '$sentAt',
                   dueDate: '$dueDate',
                   isReceived: { $eq: ['$status', 'receive'] },
+                  ...(normalizedStatus === 'approved'
+                    ? { approvedAt: '$reviewedAt', approvedBy: '$_reviewedByUser' }
+                    : normalizedStatus === 'rejected'
+                    ? { rejectedAt: '$reviewedAt', rejectedBy: '$_reviewedByUser' }
+                    : {}),
                 },
               },
             ],
@@ -928,6 +993,7 @@ export const searchAndListDocuments = async (req, res, next) => {
         { $skip: skip },
         { $limit: pageSize },
         ...createdByLookupStages,
+        ...reviewUserLookupStages,
         {
           $project: {
             _id: 1,
@@ -938,6 +1004,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             subCategory: 1,
             createdAt: 1,
             ...(isAdminRole ? { createdBy: 1 } : {}),
+            ...reviewDecisionProjection,
           },
         },
       ];
@@ -1003,6 +1070,7 @@ export const searchAndListDocuments = async (req, res, next) => {
         },
         { $unwind: { path: '$_latestFwd', preserveNullAndEmptyArrays: true } },
         ...createdByLookupStages,
+        ...reviewUserLookupStages,
         {
           $project: {
             _id: 1,
@@ -1023,6 +1091,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             dueDate: '$_latestFwd.dueDate',
             receivedAt: '$_latestFwd.receivedTime',
             openingRemarks: 1,
+            ...reviewDecisionProjection,
           },
         },
       ];
@@ -1061,6 +1130,7 @@ export const searchAndListDocuments = async (req, res, next) => {
           },
         },
         { $unwind: { path: '$currentHolderId', preserveNullAndEmptyArrays: true } },
+        ...reviewUserLookupStages,
         {
           $addFields: {
             fileTitle: '$title',
@@ -1068,6 +1138,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             filePriority: '$priority',
             fileDate: '$registrationDate',
             targetAudience: '$accessControl',
+            ...reviewDecisionProjection,
           },
         },
         {
@@ -1080,14 +1151,35 @@ export const searchAndListDocuments = async (req, res, next) => {
             _scopeInbox: 0,
             _scopeSent: 0,
             _accessorPerm: 0,
+            _userReviewFilterFwd: 0,
+            _reviewedByUser: 0,
           },
         },
       ];
     }
 
+    const reviewFilterStages = normalizedStatus
+      ? buildUserForwardLookupStages({
+          userObjId,
+          statuses: normalizedStatus === 'pending' ? ['sent', 'resend', 'receive'] : ['receive'],
+          reviewFilter:
+            normalizedStatus === 'pending'
+              ? PENDING_REVIEW_FILTER
+              : { reviewStatus: normalizedStatus },
+          as: '_userReviewFilterFwd',
+          ...(isDecisionStatus
+            ? {
+                projectFields: { _id: 1, sentAt: 1, reviewedAt: 1, reviewedBy: 1 },
+                sortStage: { $sort: { reviewedAt: -1, forwardedAt: -1 } },
+              }
+            : {}),
+        })
+      : [];
+
     // Optimized Single-Roundtrip Aggregation Pipeline with $lookup scoping & $facet
     const [result] = await Document.aggregate([
       ...scopeStages,
+      ...reviewFilterStages,
       {
         $facet: {
           totalCount: [{ $count: 'total' }],
@@ -3475,6 +3567,44 @@ export const getAllDocumentLogs = async (req, res, next) => {
 };
 
 
+const PENDING_REVIEW_FILTER = {
+  $or: [{ reviewStatus: 'pending' }, { reviewStatus: { $exists: false } }, { reviewStatus: null }],
+};
+
+const buildUserForwardLookupStages = ({
+  userObjId,
+  statuses,
+  reviewFilter,
+  as,
+  projectFields = { _id: 1 },
+  sortStage = null,
+}) => [
+  {
+    $lookup: {
+      from: 'documentforwards',
+      let: { docId: '$_id' },
+      pipeline: [
+        {
+          $match: {
+            $expr: { $eq: ['$documentId', '$$docId'] },
+            status: { $in: statuses },
+            isDeletedForDept: false,
+            $and: [
+              { $or: [{ receivedBy: userObjId }, { targetUserId: userObjId }] },
+              reviewFilter,
+            ],
+          },
+        },
+        ...(sortStage ? [sortStage] : []),
+        { $limit: 1 },
+        { $project: projectFields },
+      ],
+      as,
+    },
+  },
+  { $match: { [`${as}.0`]: { $exists: true } } },
+];
+
 /**
  * Get document and file counts for the current user (Department Admin, Employee, Super Admin)
  * GET /api/documents/my-counts
@@ -3483,7 +3613,6 @@ export const getAllDocumentLogs = async (req, res, next) => {
 export const getMyDocumentCounts = async (req, res, next) => {
   try {
     const userId = req.user.id || req.user._id;
-    const userRole = req.user.role;
     const userObjId = isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
 
     const scopeStages = buildDocumentScopePipelineStages({
@@ -3492,12 +3621,7 @@ export const getMyDocumentCounts = async (req, res, next) => {
       includeCreatedByForDeptAdmin: true,
     });
 
-    const canApprove =
-      userRole === 'super_admin' ||
-      userRole === 'department_admin' ||
-      Boolean(req.user.permissions?.canViewApprovals);
-
-    // Single-roundtrip $facet aggregation on Document (with $lookup scoping & bounded pending-file lookup)
+    // Single-roundtrip $facet aggregation on Document (with $lookup scoping & bounded forward lookups)
     const [docMetrics] = await Document.aggregate([
       ...scopeStages,
       {
@@ -3529,41 +3653,43 @@ export const getMyDocumentCounts = async (req, res, next) => {
             { $match: { '_createdSentFwds.0': { $exists: false } } },
             { $count: 'count' },
           ],
-          totalUrgentFiles: [
-            { $match: { priority: { $in: ['urgent', 'immediate'] } } },
+          totalPendingUrgentFiles: [
+            { $match: { priority: { $in: ['urgent', 'immediate'] }, status: 'active' } },
+            ...buildUserForwardLookupStages({
+              userObjId,
+              statuses: ['sent', 'resend', 'receive'],
+              reviewFilter: PENDING_REVIEW_FILTER,
+              as: '_pendingUrgentFwds',
+            }),
             { $count: 'count' },
           ],
-          totalPendingApprovalFiles: canApprove
-            ? [
-                {
-                  $lookup: {
-                    from: 'documentfiles',
-                    let: { docId: '$_id' },
-                    pipeline: [
-                      {
-                        $match: {
-                          $expr: { $eq: ['$documentId', '$$docId'] },
-                          status: 'pending',
-                        },
-                      },
-                      { $limit: 1 },
-                      { $project: { _id: 1 } },
-                    ],
-                    as: 'attachedFiles',
-                  },
-                },
-                { $match: { 'attachedFiles.0': { $exists: true } } },
-                { $count: 'count' },
-              ]
-            : [{ $match: { _id: null } }, { $count: 'count' }],
+          totalPendingApprovalFiles: [
+            ...buildUserForwardLookupStages({
+              userObjId,
+              statuses: ['receive'],
+              reviewFilter: PENDING_REVIEW_FILTER,
+              as: '_pendingApprovalFwds',
+            }),
+            { $count: 'count' },
+          ],
+          totalApprovedfiles: [
+            ...buildUserForwardLookupStages({
+              userObjId,
+              statuses: ['receive'],
+              reviewFilter: { reviewStatus: 'approved' },
+              as: '_approvedFwds',
+            }),
+            { $count: 'count' },
+          ],
         },
       },
     ]);
 
     const totalAccessibleFiles = docMetrics?.totalAccessibleFiles?.[0]?.count || 0;
     const totalCreatedFiles = docMetrics?.totalCreatedFiles?.[0]?.count || 0;
-    const totalUrgentFiles = docMetrics?.totalUrgentFiles?.[0]?.count || 0;
+    const totalPendingUrgentFiles = docMetrics?.totalPendingUrgentFiles?.[0]?.count || 0;
     const totalPendingApprovalFiles = docMetrics?.totalPendingApprovalFiles?.[0]?.count || 0;
+    const totalApprovedfiles = docMetrics?.totalApprovedfiles?.[0]?.count || 0;
 
     res.status(200).json({
       success: true,
@@ -3571,8 +3697,9 @@ export const getMyDocumentCounts = async (req, res, next) => {
       data: {
         totalAccessibleFiles,
         totalCreatedFiles,
-        totalUrgentFiles,
+        totalPendingUrgentFiles,
         totalPendingApprovalFiles,
+        totalApprovedfiles,
       },
     });
   } catch (error) {
@@ -4645,29 +4772,6 @@ export const reviewDocument = async (req, res, next) => {
       });
     }
 
-    const updatedDocument = await Document.findOneAndUpdate(
-      {
-        _id: document._id,
-        status: { $nin: ['withdrawn', 'archived'] },
-      },
-      {
-        $set: {
-          status,
-          approvedBy: currentUserId,
-          approvedAt: now,
-          approvalRemarks: cleanRemarks,
-        },
-      },
-      { new: true }
-    );
-
-    if (!updatedDocument) {
-      return res.status(409).json({
-        success: false,
-        message: 'Document status could not be updated because it was already finalized',
-      });
-    }
-
     const reviewerLabel = req.user.name || req.user.email || 'Receiver';
     await recordDocumentLog({
       documentId: document._id,
@@ -4713,7 +4817,6 @@ export const reviewDocument = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       message: `Document ${status} successfully`,
-      data: updatedDocument,
     });
   } catch (error) {
     next(error);
