@@ -634,6 +634,44 @@ export const buildDocumentScopePipelineStages = ({
   return stages;
 };
 
+export const PENDING_REVIEW_FILTER = {
+  $or: [{ reviewStatus: 'pending' }, { reviewStatus: { $exists: false } }, { reviewStatus: null }],
+};
+
+export const buildUserForwardLookupStages = ({
+  userObjId,
+  statuses,
+  reviewFilter,
+  as,
+  projectFields = { _id: 1 },
+  sortStage = null,
+}) => [
+  {
+    $lookup: {
+      from: 'documentforwards',
+      let: { docId: '$_id' },
+      pipeline: [
+        {
+          $match: {
+            $expr: { $eq: ['$documentId', '$$docId'] },
+            status: { $in: statuses },
+            isDeletedForDept: false,
+            $and: [
+              { $or: [{ receivedBy: userObjId }, { targetUserId: userObjId }] },
+              reviewFilter,
+            ],
+          },
+        },
+        ...(sortStage ? [sortStage] : []),
+        { $limit: 1 },
+        { $project: projectFields },
+      ],
+      as,
+    },
+  },
+  { $match: { [`${as}.0`]: { $exists: true } } },
+];
+
 export default {
   generateNextFileNumber,
   generateNextReceiptNumber,

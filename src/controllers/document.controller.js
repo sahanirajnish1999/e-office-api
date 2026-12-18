@@ -28,6 +28,8 @@ import {
   parseStringArray,
   parseAndValidateContactDetails,
   buildDocumentScopePipelineStages,
+  PENDING_REVIEW_FILTER,
+  buildUserForwardLookupStages,
   VALID_PRIORITIES,
   VALID_ACCESS_CONTROLS,
   VALID_FORWARD_ACTIONS,
@@ -3567,44 +3569,6 @@ export const getAllDocumentLogs = async (req, res, next) => {
 };
 
 
-const PENDING_REVIEW_FILTER = {
-  $or: [{ reviewStatus: 'pending' }, { reviewStatus: { $exists: false } }, { reviewStatus: null }],
-};
-
-const buildUserForwardLookupStages = ({
-  userObjId,
-  statuses,
-  reviewFilter,
-  as,
-  projectFields = { _id: 1 },
-  sortStage = null,
-}) => [
-  {
-    $lookup: {
-      from: 'documentforwards',
-      let: { docId: '$_id' },
-      pipeline: [
-        {
-          $match: {
-            $expr: { $eq: ['$documentId', '$$docId'] },
-            status: { $in: statuses },
-            isDeletedForDept: false,
-            $and: [
-              { $or: [{ receivedBy: userObjId }, { targetUserId: userObjId }] },
-              reviewFilter,
-            ],
-          },
-        },
-        ...(sortStage ? [sortStage] : []),
-        { $limit: 1 },
-        { $project: projectFields },
-      ],
-      as,
-    },
-  },
-  { $match: { [`${as}.0`]: { $exists: true } } },
-];
-
 /**
  * Get document and file counts for the current user (Department Admin, Employee, Super Admin)
  * GET /api/documents/my-counts
@@ -3654,19 +3618,25 @@ export const getMyDocumentCounts = async (req, res, next) => {
             { $count: 'count' },
           ],
           totalPendingUrgentFiles: [
-            { $match: { priority: { $in: ['urgent', 'immediate'] }, status: 'active' } },
+            { $match: { status: { $nin: ['withdrawn', 'archived'] } } },
             ...buildUserForwardLookupStages({
               userObjId,
               statuses: ['sent', 'resend', 'receive'],
-              reviewFilter: PENDING_REVIEW_FILTER,
+              reviewFilter: {
+                $and: [
+                  { priority: { $in: ['urgent', 'immediate', 'most_immediate'] } },
+                  PENDING_REVIEW_FILTER,
+                ],
+              },
               as: '_pendingUrgentFwds',
             }),
             { $count: 'count' },
           ],
           totalPendingApprovalFiles: [
+            { $match: { status: { $nin: ['withdrawn', 'archived'] } } },
             ...buildUserForwardLookupStages({
               userObjId,
-              statuses: ['receive'],
+              statuses: ['sent', 'resend', 'receive'],
               reviewFilter: PENDING_REVIEW_FILTER,
               as: '_pendingApprovalFwds',
             }),
@@ -3685,21 +3655,15 @@ export const getMyDocumentCounts = async (req, res, next) => {
       },
     ]);
 
-    const totalAccessibleFiles = docMetrics?.totalAccessibleFiles?.[0]?.count || 0;
-    const totalCreatedFiles = docMetrics?.totalCreatedFiles?.[0]?.count || 0;
-    const totalPendingUrgentFiles = docMetrics?.totalPendingUrgentFiles?.[0]?.count || 0;
-    const totalPendingApprovalFiles = docMetrics?.totalPendingApprovalFiles?.[0]?.count || 0;
-    const totalApprovedfiles = docMetrics?.totalApprovedfiles?.[0]?.count || 0;
-
     res.status(200).json({
       success: true,
       message: 'User document counts retrieved successfully',
       data: {
-        totalAccessibleFiles,
-        totalCreatedFiles,
-        totalPendingUrgentFiles,
-        totalPendingApprovalFiles,
-        totalApprovedfiles,
+        totalAccessibleFiles: docMetrics?.totalAccessibleFiles?.[0]?.count || 0,
+        totalCreatedFiles: docMetrics?.totalCreatedFiles?.[0]?.count || 0,
+        totalPendingUrgentFiles: docMetrics?.totalPendingUrgentFiles?.[0]?.count || 0,
+        totalPendingApprovalFiles: docMetrics?.totalPendingApprovalFiles?.[0]?.count || 0,
+        totalApprovedfiles: docMetrics?.totalApprovedfiles?.[0]?.count || 0,
       },
     });
   } catch (error) {
