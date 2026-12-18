@@ -170,6 +170,10 @@ export const login = async (req, res, next) => {
       departmentId: user.departmentId ? user.departmentId._id : null,
     });
 
+    const loginTimestamp = new Date();
+    user.lastLoginAt = loginTimestamp;
+    await User.updateOne({ _id: user._id }, { $set: { lastLoginAt: loginTimestamp } }).catch(() => {});
+
     res.status(200).json({
       success: true,
       message: 'Login successful',

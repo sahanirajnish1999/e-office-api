@@ -15,7 +15,11 @@ import {
   resolveProfileImageValue,
 } from "../utils/user.util.js";
 import { deleteImage } from "../utils/file.util.js";
-import { buildDocumentScopePipelineStages } from "../utils/document.util.js";
+import {
+  buildDocumentScopePipelineStages,
+  PENDING_REVIEW_FILTER,
+  buildUserForwardLookupStages,
+} from "../utils/document.util.js";
 import {
   isValidEmail,
   normalizeEmail,
@@ -175,15 +179,10 @@ export const createMinistryAdmin = async (req, res, next) => {
       );
     }
 
-    const populated = await User.findById(admin._id).populate(
-      "ministryId",
-      "name code description",
-    );
-
     res.status(201).json({
       success: true,
       message: `Ministry Admin created successfully for ${ministry.name}`,
-      data: populated,
+      data: admin,
     });
   } catch (error) {
     next(error);
@@ -897,12 +896,11 @@ export const listUsers = async (req, res, next) => {
 /**
  * Get dashboard overview summary counts for current user:
  * total file access count, pending files, total self notification count
- * GET /api/users/dashboard-summary
+ * GET /api/users/dashboard
  */
 export const getUserDashboardSummary = async (req, res, next) => {
   try {
     const userId = req.user.id || req.user._id;
-    const userRole = req.user.role;
     const userObjId = isValidObjectId(userId)
       ? new mongoose.Types.ObjectId(userId)
       : userId;
@@ -913,69 +911,155 @@ export const getUserDashboardSummary = async (req, res, next) => {
       includeCreatedByForDeptAdmin: true,
     });
 
-    const canApprove =
-      userRole === "super_admin" ||
-      userRole === "department_admin" ||
-      Boolean(req.user.permissions?.canViewApprovals);
-
-    // Run single-roundtrip Document aggregation (with $lookup scoping) and Notification pipeline
+    // Single-roundtrip aggregations in parallel: Document $facet + Notification $facet
     const [docMetricsResult, notifMetricsResult] = await Promise.all([
       Document.aggregate([
         ...docScopeStages,
         {
           $facet: {
-            totalFileAccessCount: [{ $count: "count" }],
-            pendingFiles: canApprove
-              ? [
-                  {
-                    $lookup: {
-                      from: "documentfiles",
-                      let: { docId: "$_id" },
-                      pipeline: [
-                        {
-                          $match: {
-                            $expr: { $eq: ["$documentId", "$$docId"] },
-                            status: "pending",
-                          },
-                        },
-                        { $limit: 1 },
-                        { $project: { _id: 1 } },
-                      ],
-                      as: "attachedFiles",
+            totalAccessible: [{ $count: "count" }],
+            totalCreated: [
+              { $match: { createdBy: userObjId } },
+              {
+                $lookup: {
+                  from: "documentforwards",
+                  let: { docId: "$_id" },
+                  pipeline: [
+                    {
+                      $match: {
+                        $expr: { $eq: ["$documentId", "$$docId"] },
+                        forwardedBy: userObjId,
+                        status: { $in: ["sent", "resend", "receive"] },
+                        isDeletedForDept: false,
+                      },
                     },
-                  },
-                  { $match: { "attachedFiles.0": { $exists: true } } },
-                  { $count: "count" },
-                ]
-              : [{ $match: { _id: null } }, { $count: "count" }],
+                    { $limit: 1 },
+                    { $project: { _id: 1 } },
+                  ],
+                  as: "_createdSentFwds",
+                },
+              },
+              { $match: { "_createdSentFwds.0": { $exists: false } } },
+              { $count: "count" },
+            ],
+            totalPendingUrgent: [
+              { $match: { status: { $nin: ["withdrawn", "archived"] } } },
+              ...buildUserForwardLookupStages({
+                userObjId,
+                statuses: ["sent", "resend", "receive"],
+                reviewFilter: {
+                  $and: [
+                    { priority: { $in: ["urgent", "immediate", "most_immediate"] } },
+                    PENDING_REVIEW_FILTER,
+                  ],
+                },
+                as: "_pendingUrgentFwds",
+              }),
+              { $count: "count" },
+            ],
+            totalPendingApproval: [
+              { $match: { status: { $nin: ["withdrawn", "archived"] } } },
+              ...buildUserForwardLookupStages({
+                userObjId,
+                statuses: ["sent", "resend", "receive"],
+                reviewFilter: PENDING_REVIEW_FILTER,
+                as: "_pendingApprovalFwds",
+              }),
+              { $count: "count" },
+            ],
+            totalApproved: [
+              ...buildUserForwardLookupStages({
+                userObjId,
+                statuses: ["receive"],
+                reviewFilter: { reviewStatus: "approved" },
+                as: "_approvedFwds",
+              }),
+              { $count: "count" },
+            ],
           },
         },
       ]),
       Notification.aggregate([
         {
           $match: {
-            broadcast: "self",
-            createdBy: userObjId,
             status: { $ne: "archived" },
+            $or: [
+              { broadcast: "self", createdBy: userObjId },
+              { broadcast: "global" },
+              { broadcast: "specific_user", targetUser: userObjId },
+            ],
           },
         },
-        { $count: "count" },
+        {
+          $lookup: {
+            from: "notificationdeletes",
+            let: { notifId: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ["$notificationId", "$$notifId"] },
+                  userId: userObjId,
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: "_deleted",
+          },
+        },
+        { $match: { "_deleted.0": { $exists: false } } },
+        {
+          $lookup: {
+            from: "notificationreads",
+            let: { notifId: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ["$notificationId", "$$notifId"] },
+                  userId: userObjId,
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: "_read",
+          },
+        },
+        { $match: { "_read.0": { $exists: false } } },
+        {
+          $facet: {
+            totalUnreadSelf: [
+              { $match: { broadcast: "self" } },
+              { $count: "count" },
+            ],
+            totalUnread: [
+              { $match: { broadcast: { $ne: "self" } } },
+              { $count: "count" },
+            ],
+          },
+        },
       ]),
     ]);
 
     const docMetrics = docMetricsResult?.[0];
-    const totalFileAccessCount =
-      docMetrics?.totalFileAccessCount?.[0]?.count || 0;
-    const pendingFiles = docMetrics?.pendingFiles?.[0]?.count || 0;
-    const totalSelfNotificationCount = notifMetricsResult?.[0]?.count || 0;
+    const notifMetrics = notifMetricsResult?.[0];
 
     res.status(200).json({
       success: true,
-      message: "User summary counts retrieved successfully",
+      message: "User document counts retrieved successfully",
       data: {
-        totalFileAccessCount,
-        pendingFiles,
-        totalSelfNotificationCount,
+        files: {
+          totalAccessible: docMetrics?.totalAccessible?.[0]?.count || 0,
+          totalCreated: docMetrics?.totalCreated?.[0]?.count || 0,
+          totalPendingUrgent: docMetrics?.totalPendingUrgent?.[0]?.count || 0,
+          totalPendingApproval:
+            docMetrics?.totalPendingApproval?.[0]?.count || 0,
+          totalApproved: docMetrics?.totalApproved?.[0]?.count || 0,
+        },
+        notifications: {
+          totalUnreadSelf: notifMetrics?.totalUnreadSelf?.[0]?.count || 0,
+          totalUnread: notifMetrics?.totalUnread?.[0]?.count || 0,
+        },
       },
     });
   } catch (error) {
