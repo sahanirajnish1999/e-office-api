@@ -2,10 +2,10 @@ import express from 'express';
 import morgan from 'morgan';
 import path from 'node:path';
 import apiRoutes from './routes/api.routes.js';
-import kmsRoutes from './routes/kms.routes.js';
-import { corsMiddleware } from './middlewares/cors.middleware.js';
-import { authenticateToken } from './middlewares/auth.middleware.js';
-import { notFoundHandler, errorHandler } from './middlewares/error.middleware.js';
+import kmsRoutes from './routes/kms/kms.routes.js';
+import { corsMiddleware } from './middlewares/shared/cors.middleware.js';
+import { authenticateToken } from './middlewares/shared/auth.middleware.js';
+import { notFoundHandler, errorHandler } from './middlewares/shared/error.middleware.js';
 import { appConfig } from './config/app.config.js';
 
 const app = express();

@@ -1,18 +1,18 @@
 import { Router } from 'express';
-import authRoutes from './auth.routes.js';
-import userRoutes from './user.routes.js';
-import ministryRoutes from './ministry.routes.js';
-import departmentRoutes from './department.routes.js';
-import employeeRoutes from './employee.routes.js';
-import emailRequestRoutes from './email.request.routes.js';
-import documentRoutes from './document.routes.js';
-import virtualStickyRoutes from './virtual.sticky.routes.js';
-import notificationRoutes from './notification.routes.js';
-import documentWorkflowStatusRoutes from './document.workflow.status.routes.js';
-import userStatusRoutes from './user.status.routes.js';
-import documentOptionRoutes from './document.option.routes.js';
-import receiptRoutes from './receipt.routes.js';
-import noteRoutes from './note.routes.js';
+import authRoutes from './auth/auth.routes.js';
+import userRoutes from './users/user.routes.js';
+import ministryRoutes from './organization/ministry.routes.js';
+import departmentRoutes from './organization/department.routes.js';
+import employeeRoutes from './users/employee.routes.js';
+import emailRequestRoutes from './auth/email.request.routes.js';
+import documentRoutes from './documents/document.routes.js';
+import virtualStickyRoutes from './collaboration/virtual.sticky.routes.js';
+import notificationRoutes from './notifications/notification.routes.js';
+import documentWorkflowStatusRoutes from './documents/document.workflow.status.routes.js';
+import userStatusRoutes from './users/user.status.routes.js';
+import documentOptionRoutes from './documents/document.option.routes.js';
+import receiptRoutes from './receipts/receipt.routes.js';
+import noteRoutes from './collaboration/note.routes.js';
 
 const router = Router();
 
