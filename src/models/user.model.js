@@ -107,6 +107,48 @@ const userSchema = new mongoose.Schema(
       canDeletePermanent:     { type: Boolean, default: false },
       canViewApprovals:       { type: Boolean, default: false },
       canViewProfile:         { type: Boolean, default: true },
+      // KMS Module Permissions
+      canViewKms:             { type: Boolean, default: true },
+      canCreateKms:           { type: Boolean, default: false },
+      canReviewKms:           { type: Boolean, default: false },
+      canPublishKms:          { type: Boolean, default: false },
+      canManageKmsFolders:    { type: Boolean, default: false },
+      canManageKmsTaxonomy:   { type: Boolean, default: false },
+      canViewKmsAudit:        { type: Boolean, default: false },
+      canManageKmsGroups:     { type: Boolean, default: false },
+    },
+    lastLoginAt: {
+      type: Date,
+      default: null,
+    },
+    digitalSignatureRef: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    kmsPreferences: {
+      language: {
+        type: String,
+        trim: true,
+        lowercase: true,
+        default: 'english',
+      },
+      landingPage: {
+        type: String,
+        enum: [
+          'Dashboard',
+          'Inbox',
+          'CentralDocs',
+          'MyDocs',
+          'ContactGroup',
+          'Share',
+          'Pending',
+          'Subscribe',
+          'ManageSubscription',
+          'Published',
+        ],
+        default: 'Dashboard',
+      },
     },
     passwordResetToken: {
       type: String,

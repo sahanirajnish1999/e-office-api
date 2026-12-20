@@ -1,4 +1,5 @@
 import { User } from '../models/user.model.js';
+import { appConfig } from '../config/app.config.js';
 import { generateToken } from '../utils/token.util.js';
 import { hashToken } from '../utils/crypto.util.js';
 import { sendPasswordResetEmail, sendAccountCreatedEmail } from '../utils/mail.util.js';
@@ -163,6 +164,13 @@ export const login = async (req, res, next) => {
       });
     }
 
+    if (user.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Account is deactivated. Please contact administrator.',
+      });
+    }
+
     const token = generateToken({
       id: user._id,
       email: user.email,
@@ -224,12 +232,16 @@ export const forgotPassword = async (req, res, next) => {
 
     // Send verification email
     try {
-      const emailResult = await sendPasswordResetEmail(user.email, resetToken, req.get('host'));
-      res.status(200).json({
+      const resetBaseHost = appConfig.frontendUrl || req.get('host');
+      const emailResult = await sendPasswordResetEmail(user.email, resetToken, resetBaseHost);
+      const responsePayload = {
         success: true,
-        message: 'Password reset token sent to your email',
-        previewUrl: emailResult.previewUrl, // Provided for Ethereal email testing
-      });
+        message: 'If an account exists with this email, a password reset token has been sent.',
+      };
+      if (process.env.NODE_ENV !== 'production' && emailResult?.previewUrl) {
+        responsePayload.previewUrl = emailResult.previewUrl;
+      }
+      res.status(200).json(responsePayload);
     } catch (_mailError) {
       user.passwordResetToken = undefined;
       user.passwordResetExpires = undefined;

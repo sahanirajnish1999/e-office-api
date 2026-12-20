@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { escapeRegex } from "../utils/kms.document.util.js";
 import { User } from "../models/user.model.js";
 import { Department } from "../models/department.model.js";
 import { Ministry } from "../models/ministry.model.js";
@@ -807,7 +808,7 @@ export const listUsers = async (req, res, next) => {
     // 1. Text Search across name, employee ID, email, designation
     const searchText = (search || q || "").trim();
     if (searchText) {
-      const regex = new RegExp(searchText, "i");
+      const regex = new RegExp(escapeRegex(searchText), "i");
       query.$or = [
         { name: regex },
         { employeeId: regex },

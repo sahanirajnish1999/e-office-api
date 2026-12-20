@@ -57,6 +57,7 @@ import {
   uploadDocumentFile,
   getDocumentFiles,
   getDocumentFileById,
+  streamDocumentFile,
   reviewDocumentFile,
   deleteDocumentFile,
 } from '../controllers/document.file.controller.js';
@@ -69,7 +70,7 @@ import { authenticateToken } from '../middlewares/auth.middleware.js';
 import { authorizeRoles } from '../middlewares/role.middleware.js';
 import { checkDocumentAccess } from '../middlewares/document.access.middleware.js';
 import { checkPermission } from '../middlewares/permission.middleware.js';
-import { upload, createUpload, handleMulterError, autoCleanupOnError } from '../middlewares/upload.middleware.js';
+import { upload, documentUpload, createUpload, handleMulterError, autoCleanupOnError } from '../middlewares/upload.middleware.js';
 
 const stickyAttachmentUpload = createUpload([
   '.pdf',
@@ -98,7 +99,7 @@ router.use(authenticateToken);
 router.post(
   '/',
   checkPermission('canCreateFile'),
-  upload.fields([
+  documentUpload.fields([
     { name: 'files' },
     { name: 'file', maxCount: 1 },
     { name: 'logo', maxCount: 1 },
@@ -111,7 +112,7 @@ router.put(
   '/:id',
   checkPermission('canCreateFile'),
   checkDocumentAccess('canEdit'),
-  upload.fields([
+  documentUpload.fields([
     { name: 'files' },
     { name: 'file', maxCount: 1 },
     { name: 'logo', maxCount: 1 },
@@ -249,6 +250,7 @@ router.post(
   uploadDocumentFile
 );
 router.get('/:id/files', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentFiles);
+router.get('/:id/files/:fileId/stream', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), streamDocumentFile);
 router.get('/:id/files/:fileId', checkPermission('canViewMyFiles'), checkDocumentAccess('canView'), getDocumentFileById);
 router.patch(
   '/:id/files/:fileId/review',

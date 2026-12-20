@@ -20,27 +20,55 @@ const storage = multer.diskStorage({
   },
 });
 
-const FILE_SIZE_LIMIT_MB = 5;
+const FILE_SIZE_LIMIT_MB = 25;
 
-export const upload = multer({
-  storage,
-  limits: { fileSize: FILE_SIZE_LIMIT_MB * 1024 * 1024 },
-});
+const DEFAULT_ALLOWED_TYPES = [
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.txt',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.webp',
+  '.zip',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/octet-stream',
+];
 
-/**
- * Create a Multer upload instance restricted to specific MIME types or extensions.
- * @param {string[]} allowedTypes - Allowed MIME types (e.g. 'image/png') or extensions (e.g. '.pdf')
- */
-export const createUpload = (allowedTypes = []) => {
+const buildFileFilter = (allowedTypes) => {
   const normalized = allowedTypes.map((t) => t.toLowerCase());
+  const allowedExts = normalized.filter((t) => t.startsWith('.'));
+  const allowedMimes = normalized.filter((t) => !t.startsWith('.'));
 
-  const fileFilter = (req, file, cb) => {
+  return (req, file, cb) => {
     if (normalized.length === 0) return cb(null, true);
 
     const ext = path.extname(file.originalname || '').toLowerCase();
     const mime = (file.mimetype || '').toLowerCase();
 
-    if (normalized.includes(mime) || normalized.includes(ext)) {
+    const extAllowed = allowedExts.length === 0 || allowedExts.includes(ext);
+    const mimeAllowed = allowedMimes.length === 0 || allowedMimes.includes(mime);
+
+    if (extAllowed && mimeAllowed) {
       return cb(null, true);
     }
 
@@ -52,11 +80,29 @@ export const createUpload = (allowedTypes = []) => {
     err.allowedTypes = allowedTypes;
     return cb(err, false);
   };
+};
 
+export const upload = multer({
+  storage,
+  limits: { fileSize: FILE_SIZE_LIMIT_MB * 1024 * 1024 },
+  fileFilter: buildFileFilter(DEFAULT_ALLOWED_TYPES),
+});
+
+export const documentUpload = multer({
+  storage,
+  limits: { fileSize: FILE_SIZE_LIMIT_MB * 1024 * 1024, files: 5 },
+  fileFilter: buildFileFilter(DEFAULT_ALLOWED_TYPES),
+});
+
+/**
+ * Create a Multer upload instance restricted to specific MIME types and/or extensions.
+ * @param {string[]} allowedTypes - Allowed MIME types (e.g. 'image/png') and/or extensions (e.g. '.pdf')
+ */
+export const createUpload = (allowedTypes = []) => {
   return multer({
     storage,
     limits: { fileSize: FILE_SIZE_LIMIT_MB * 1024 * 1024 },
-    fileFilter,
+    fileFilter: buildFileFilter(allowedTypes),
   });
 };
 
@@ -142,7 +188,7 @@ export const handleMulterError = (err, req, res, next) => {
       case 'LIMIT_FILE_COUNT':
         return res.status(400).json({
           success: false,
-          message: `Too many files uploaded for field '${fieldName}'. Only 1 file per field is allowed.`,
+          message: 'Too many files uploaded. A maximum of 5 files is allowed per request.',
           error: { code: 'TOO_MANY_FILES', field: fieldName },
         });
       case 'LIMIT_UNEXPECTED_FILE':

@@ -4,6 +4,7 @@ import { Document } from '../models/document.model.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
+import { escapeRegex } from '../utils/kms.document.util.js';
 
 /**
  * 1. Create a Remark for a Document (POST /api/documents/:id/remarks)
@@ -82,7 +83,7 @@ export const getRemarksByDocument = async (req, res, next) => {
     }
 
     if (search && typeof search === 'string' && search.trim()) {
-      const searchRegex = new RegExp(search.trim(), 'i');
+      const searchRegex = new RegExp(escapeRegex(search.trim()), 'i');
       matchQuery.$or = [
         { comment: searchRegex },
         { userName: searchRegex },

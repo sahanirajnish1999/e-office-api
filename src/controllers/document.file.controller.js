@@ -44,16 +44,19 @@ export const uploadDocumentFile = async (req, res, next) => {
     const moved = moveToDocumentFolder(req.file.path, document._id, 'files');
     const finalStoredFilename = moved ? moved.filename : req.file.filename;
     const finalFilePath = moved ? moved.destPath : req.file.path;
-    const finalFileUrl = moved ? moved.fileUrl : `/uploads/${req.file.filename}`;
+
+    const fileId = new mongoose.Types.ObjectId();
+    const mappedFileUrl = `/api/documents/${document._id}/files/${fileId}/stream`;
 
     const newFile = await DocumentFile.create({
+      _id: fileId,
       documentId: document._id,
       uploadUserId: req.user._id,
       uploadTime: new Date(),
       originalName: req.file.originalname || '',
       storedFilename: finalStoredFilename,
       filePath: finalFilePath,
-      fileUrl: finalFileUrl,
+      fileUrl: mappedFileUrl,
       mimeType: req.file.mimetype || '',
       fileSize: req.file.size || 0,
       pageNumber,
@@ -512,6 +515,41 @@ export const getDocumentFileCounts = async (req, res, next) => {
         approvedFiles: docMetrics?.totalApprovedfiles?.[0]?.count ?? 0,
       },
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Stream an attached document file securely via ID mapping
+ * GET /api/documents/:id/files/:fileId/stream
+ */
+export const streamDocumentFile = async (req, res, next) => {
+  try {
+    const { id, fileId } = req.params;
+    const isDownload = req.query.download === 'true';
+
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(fileId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID or file ID format',
+      });
+    }
+
+    const fileRecord = await DocumentFile.findOne({ _id: fileId, documentId: id }).lean();
+    if (!fileRecord || !fileRecord.filePath || !fs.existsSync(fileRecord.filePath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'File not found',
+      });
+    }
+
+    const safeName = encodeURIComponent(fileRecord.originalName || fileRecord.storedFilename || 'document');
+    res.setHeader('Content-Type', fileRecord.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    return fs.createReadStream(fileRecord.filePath).pipe(res);
   } catch (error) {
     next(error);
   }

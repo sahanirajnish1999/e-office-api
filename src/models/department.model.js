@@ -21,6 +21,27 @@ const departmentSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    type: {
+      type: String,
+      enum: ['Ministry', 'Department', 'Division', 'Section'],
+      default: 'Department',
+    },
+    parentDepartmentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Department',
+      default: null,
+      index: true,
+    },
+    headUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
     ministryId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Ministry',

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { escapeRegex } from '../utils/kms.document.util.js';
 import { Receipt } from '../models/receipt.model.js';
 import { ReceiptFile } from '../models/receipt.file.model.js';
 import { ReceiptMovement } from '../models/receipt.movement.model.js';
@@ -394,7 +395,7 @@ const buildReceiptPopulationLookups = () => [
 const buildSearchStages = (search) => {
   const cleanSearch = search !== undefined ? String(search).trim() : '';
   if (!cleanSearch) return [];
-  const regex = new RegExp(cleanSearch, 'i');
+  const regex = new RegExp(escapeRegex(cleanSearch), 'i');
   return [
     ...buildDeptAndContactLookups(),
     {

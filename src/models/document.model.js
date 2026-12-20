@@ -16,7 +16,6 @@ const documentSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
-      index: true,
     },
     nature: {
       type: String,
@@ -250,6 +249,13 @@ documentSchema.index(
   { language_override: 'textLanguageOverride' }
 );
 documentSchema.index({ departmentId: 1, priority: 1, accessControl: 1, registrationDate: -1 });
+documentSchema.index(
+  { compNo: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { compNo: { $type: 'string', $gt: '' } },
+  }
+);
 
 export const Document = mongoose.model('Document', documentSchema);
 export default Document;

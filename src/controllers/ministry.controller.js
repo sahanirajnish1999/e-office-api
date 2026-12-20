@@ -4,6 +4,7 @@ import { Department } from '../models/department.model.js';
 import { User } from '../models/user.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
+import { escapeRegex } from '../utils/kms.document.util.js';
 
 /**
  * 1. Create Ministry
@@ -77,7 +78,7 @@ export const listMinistries = async (req, res, next) => {
 
     const searchText = (search || q || '').trim();
     if (searchText) {
-      const regex = new RegExp(searchText, 'i');
+      const regex = new RegExp(escapeRegex(searchText), 'i');
       matchQuery.$or = [{ name: regex }, { code: regex }];
     }
 

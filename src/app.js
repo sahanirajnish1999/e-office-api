@@ -2,11 +2,14 @@ import express from 'express';
 import morgan from 'morgan';
 import path from 'node:path';
 import apiRoutes from './routes/api.routes.js';
+import kmsRoutes from './routes/kms.routes.js';
 import { corsMiddleware } from './middlewares/cors.middleware.js';
+import { authenticateToken } from './middlewares/auth.middleware.js';
 import { notFoundHandler, errorHandler } from './middlewares/error.middleware.js';
 import { appConfig } from './config/app.config.js';
 
 const app = express();
+app.disable('x-powered-by');
 
 // HTTP request logger
 app.use(morgan('dev'));
@@ -21,7 +24,7 @@ const stripJsonComments = (text) =>
   );
 
 // Body parsers: fast-path standard JSON and only strip inline comments outside strings when needed
-app.use(express.text({ type: ['application/json', 'text/plain'] }));
+app.use(express.text({ type: ['application/json', 'text/plain'], limit: '2mb' }));
 app.use((req, res, next) => {
   if (typeof req.body === 'string' && req.body.trim()) {
     try {
@@ -38,11 +41,49 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Serve uploaded files statically
-app.use('/uploads', express.static(path.resolve(process.cwd(), appConfig.uploadDir || 'uploads')));
+// Strip MongoDB operator keys (starting with '$' or containing '.') from request objects
+const sanitizeMongoKeys = (target) => {
+  if (!target || typeof target !== 'object') return;
+  if (Array.isArray(target)) {
+    target.forEach(sanitizeMongoKeys);
+    return;
+  }
+  for (const key of Object.keys(target)) {
+    if (key.startsWith('$') || key.includes('.')) {
+      delete target[key];
+    } else {
+      sanitizeMongoKeys(target[key]);
+    }
+  }
+};
+
+app.use((req, _res, next) => {
+  sanitizeMongoKeys(req.body);
+  sanitizeMongoKeys(req.query);
+  sanitizeMongoKeys(req.params);
+  next();
+});
+
+// Block raw unauthenticated static access to protected KMS files
+app.use('/uploads/kms', (_req, res) => {
+  res.status(403).json({
+    success: false,
+    error: {
+      code: 'FORBIDDEN_STATIC_ACCESS',
+      message: 'Direct static access to KMS files is disabled. Use /api/kms/documents/:id/file.',
+    },
+  });
+});
+
+// Serve uploaded files statically for legacy eFile routes (authenticated users only)
+app.use(
+  '/uploads',
+  authenticateToken,
+  express.static(path.resolve(process.cwd(), appConfig.uploadDir || 'uploads'))
+);
 
 // Root health check endpoint
 app.get('/', (req, res) => {
@@ -52,6 +93,9 @@ app.get('/', (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Mount KMS v1 routes (isolated envelope & error pipeline)
+app.use('/api/kms', kmsRoutes);
 
 // Mount modular API routes
 app.use('/api', apiRoutes);

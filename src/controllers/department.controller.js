@@ -4,6 +4,7 @@ import { Ministry } from '../models/ministry.model.js';
 import { User } from '../models/user.model.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { isValidObjectId } from '../utils/validator.util.js';
+import { escapeRegex } from '../utils/kms.document.util.js';
 
 export const createDepartment = async (req, res, next) => {
   try {
@@ -165,7 +166,7 @@ export const listDepartments = async (req, res, next) => {
     // 5. Multi-field Search: Department Name, Code, Admin Name
     const searchText = (search || q || '').trim();
     if (searchText) {
-      const regex = new RegExp(searchText, 'i');
+      const regex = new RegExp(escapeRegex(searchText), 'i');
       pipeline.push({
         $match: {
           $or: [

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import mongoose from 'mongoose';
+import { escapeRegex } from '../utils/kms.document.util.js';
 import { Document } from '../models/document.model.js';
 import { Department } from '../models/department.model.js';
 import { DocumentLog } from '../models/document.log.model.js';
@@ -428,11 +429,55 @@ const finalizeCreatedFile = async ({
   });
 };
 
+const isUncertainCreationWrite = (error) => Boolean(
+  error?.writeConcernError ||
+  error?.err ||
+  error?.result?.getWriteConcernError?.() ||
+  error?.hasErrorLabel?.('RetryableWriteError') ||
+  (error instanceof mongoose.mongo.MongoError && ![11000, 121].includes(error.code))
+);
+
+const cleanupFailedDocumentCreation = async (creation) => {
+  if (!creation || creation.documentCreated) return;
+
+  const { documentId, movedPaths, filesAttempted } = creation;
+  if (!movedPaths.length && !filesAttempted) return;
+
+  try {
+    if (creation.documentAttempted) {
+      const existing = await Document.findById(documentId).select('_id').read('primary').lean();
+      // A failed write may still commit after the primary read returns.
+      if (existing || creation.documentWriteUncertain) {
+        console.warn(`Retaining uploads for document ${documentId}: document write may have committed`);
+        return;
+      }
+    }
+
+    if (filesAttempted) {
+      // A delayed attachment insert could still reference its uploaded file.
+      if (creation.filesWriteUncertain) {
+        console.warn(`Retaining uploads for document ${documentId}: attachment write outcome is uncertain`);
+        return;
+      }
+      const result = await DocumentFile.deleteMany(
+        { documentId },
+        { writeConcern: { w: 'majority' } }
+      );
+      if (!result.acknowledged) throw new Error('DocumentFile cleanup was not acknowledged');
+    }
+
+    removeDocumentFolder(documentId);
+  } catch (cleanupError) {
+    console.warn(`Warning cleaning up failed document creation ${documentId}:`, cleanupError.message);
+  }
+};
+
 /**
  * 1. Upload & Create Document
  * Admin / Super Admin
  */
 export const createDocument = async (req, res, next) => {
+  let creation;
   try {
     const uploadedFiles = [];
     if (req.files?.files && Array.isArray(req.files.files)) {
@@ -557,6 +602,15 @@ export const createDocument = async (req, res, next) => {
 
     // Pre-generate document ObjectId to organize files in dedicated folders
     const docId = new mongoose.Types.ObjectId();
+    creation = {
+      documentId: docId,
+      movedPaths: [],
+      filesAttempted: false,
+      filesWriteUncertain: false,
+      documentAttempted: false,
+      documentWriteUncertain: false,
+      documentCreated: false,
+    };
 
     // Organize uploaded file(s) in uploads/uploaded-files/<docId>/files/ and batch insert in DocumentFile
     let createdDocumentFiles = [];
@@ -569,6 +623,7 @@ export const createDocument = async (req, res, next) => {
     for (let i = 0; i < uploadedFiles.length; i++) {
       const uFile = uploadedFiles[i];
       const moved = moveToDocumentFolder(uFile.path, docId, 'files');
+      if (moved) creation.movedPaths.push(moved.destPath);
       const finalStoredFilename = moved ? moved.filename : uFile.filename;
       const finalFilePath = moved ? moved.destPath : uFile.path;
       const finalFileUrl = moved ? moved.fileUrl : `/uploads/${uFile.filename}`;
@@ -598,9 +653,11 @@ export const createDocument = async (req, res, next) => {
     }
 
     if (filePayloads.length > 0) {
+      creation.filesAttempted = true;
       try {
         createdDocumentFiles = await DocumentFile.insertMany(filePayloads, { ordered: false });
       } catch (fileErr) {
+        creation.filesWriteUncertain = isUncertainCreationWrite(fileErr);
         console.warn('Warning creating initial DocumentFile records:', fileErr.message);
         if (Array.isArray(fileErr.insertedDocs)) {
           createdDocumentFiles = fileErr.insertedDocs;
@@ -615,6 +672,7 @@ export const createDocument = async (req, res, next) => {
 
     if (logoFile) {
       const movedLogo = moveToDocumentFolder(logoFile.path, docId, 'logo');
+      if (movedLogo) creation.movedPaths.push(movedLogo.destPath);
       logoUrl = movedLogo ? movedLogo.fileUrl : `/uploads/${logoFile.filename}`;
       finalLogoFileName = movedLogo ? movedLogo.filename : logoFile.filename;
       logoOriginalName = logoFile.originalname;
@@ -655,10 +713,13 @@ export const createDocument = async (req, res, next) => {
 
     let document;
     for (let attempt = 0; attempt < 5; attempt++) {
+      creation.documentAttempted = true;
       try {
         document = await Document.create(documentPayload);
+        creation.documentCreated = true;
         break;
       } catch (err) {
+        creation.documentWriteUncertain ||= isUncertainCreationWrite(err);
         const isCompNoConflict =
           err?.code === 11000 && Boolean(err?.keyPattern?.compNo);
         if (!isCompNoConflict || attempt === 4) {
@@ -685,6 +746,7 @@ export const createDocument = async (req, res, next) => {
       data: responseData,
     });
   } catch (error) {
+    await cleanupFailedDocumentCreation(creation);
     next(error);
   }
 };
@@ -3440,7 +3502,7 @@ export const getAllDocumentLogs = async (req, res, next) => {
 
     const targetUserName = (employeeName || userName || '').trim();
     if (targetUserName) {
-      query.userName = new RegExp(targetUserName, 'i');
+      query.userName = new RegExp(escapeRegex(targetUserName), 'i');
     }
 
     if (onlyEmployees === 'true' || onlyEmployees === true) {
@@ -3453,7 +3515,7 @@ export const getAllDocumentLogs = async (req, res, next) => {
     }
 
     if (departmentName && departmentName.trim()) {
-      query.departmentName = new RegExp(departmentName.trim(), 'i');
+      query.departmentName = new RegExp(escapeRegex(departmentName.trim()), 'i');
     }
 
     // 3. Role-based isolation (applied after optional query filters so scope cannot be bypassed)
@@ -3477,11 +3539,11 @@ export const getAllDocumentLogs = async (req, res, next) => {
 
     // 3. File Number & Action filters
     if (fileNumber && fileNumber.trim()) {
-      query.fileNumber = new RegExp(fileNumber.trim(), 'i');
+      query.fileNumber = new RegExp(escapeRegex(fileNumber.trim()), 'i');
     }
 
     if (action && action.trim()) {
-      query.action = new RegExp(action.trim(), 'i');
+      query.action = new RegExp(escapeRegex(action.trim()), 'i');
     }
 
     // 4. Time Range Filter: all_time | today | 7_days | specific_month | custom

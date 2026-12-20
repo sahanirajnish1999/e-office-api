@@ -77,6 +77,15 @@ export const VALID_PERMISSIONS = [
   'canDeletePermanent',
   'canViewApprovals',
   'canViewProfile',
+  // KMS Module Permissions
+  'canViewKms',
+  'canCreateKms',
+  'canReviewKms',
+  'canPublishKms',
+  'canManageKmsFolders',
+  'canManageKmsTaxonomy',
+  'canViewKmsAudit',
+  'canManageKmsGroups',
 ];
 
 /**
