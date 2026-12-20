@@ -1,3 +1,4 @@
+import { buildDocumentActionFilter } from '../utils/document.action.filter.js';
 import { canViewPart } from './document.part.controller.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -3742,6 +3743,9 @@ export const getDocumentLogs = async (req, res, next) => {
       { $match: parkingLogVisibility(logUserId) },
     ];
 
+    const actionFilter = buildDocumentActionFilter(req.query.action);
+    if (actionFilter) pipeline.push({ $match: { action: actionFilter } });
+
     // Stage 3: Facet for single-query pagination + field projection (_id -> id)
     pipeline.push({
       $facet: {
@@ -3868,9 +3872,8 @@ export const getAllDocumentLogs = async (req, res, next) => {
       query.fileNumber = new RegExp(escapeRegex(fileNumber.trim()), 'i');
     }
 
-    if (action && action.trim()) {
-      query.action = new RegExp(escapeRegex(action.trim()), 'i');
-    }
+    const actionFilter = buildDocumentActionFilter(action);
+    if (actionFilter) query.action = actionFilter;
 
     // 4. Time Range Filter: all_time | today | 7_days | specific_month | custom
     const appliedRange = (timeRange || '').toLowerCase();

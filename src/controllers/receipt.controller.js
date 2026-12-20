@@ -1,6 +1,11 @@
 import mongoose from 'mongoose';
 import { escapeRegex } from '../utils/kms.document.util.js';
 import { Receipt } from '../models/receipt.model.js';
+import { ReceiptLog } from '../models/receipt.log.model.js';
+import { recordReceiptLog } from '../utils/receipt.logger.js';
+import { receiptLogScope, buildReceiptLogFilters } from '../utils/receipt.log.query.js';
+import { canReadReceiptLogs } from '../utils/receipt.log.access.js';
+import { validateReceiptReopening } from '../utils/receipt.reopen.util.js';
 import { ReceiptFile } from '../models/receipt.file.model.js';
 import { ReceiptMovement } from '../models/receipt.movement.model.js';
 import { ReceiptInboxItem } from '../models/receipt.inbox.item.model.js';
@@ -293,6 +298,11 @@ export const createReceipt = async (req, res, next) => {
         classification: 'Workflow Directive',
         status: 'active',
       }).catch((err) => console.warn('Warning creating receipt notification:', err.message));
+    }
+
+    await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_CREATED', req });
+    if (forwardTargetUser) {
+      await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_FORWARDED', details: `To ${forwardTargetUser._id}`, req });
     }
 
     const responseData = receipt.toObject ? receipt.toObject() : { ...receipt };
@@ -920,7 +930,7 @@ const getSingleReceiptDetails = async (req, res, receiptId, { includeDetailField
       !isUnmockedOffline(ReceiptMovement, 'findOneAndUpdate')
     ) {
       const now = new Date();
-      await Promise.all([
+      const [receivedMovement] = await Promise.all([
         ReceiptMovement.findOneAndUpdate(
           { _id: latestMovement._id, status: 'sent', toUserId: toObjId(userId) },
           { $set: { status: 'received', receivedAt: now } },
@@ -933,6 +943,9 @@ const getSingleReceiptDetails = async (req, res, receiptId, { includeDetailField
           )
           : Promise.resolve(),
       ]);
+      if (receivedMovement) {
+        await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_RECEIVED', details: `Movement ${latestMovement._id}`, req });
+      }
     }
 
     if (userId && !isUnmockedOffline(ReceiptInboxItem, 'updateMany')) {
@@ -1355,6 +1368,8 @@ export const forwardReceipt = async (req, res, next) => {
       );
     }
 
+    await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_FORWARDED', details: `To ${targetUser._id}; ${cleanRemarks}`, req });
+
     const responseData = updatedReceipt.toObject ? updatedReceipt.toObject() : { ...updatedReceipt };
     if (movement) {
       responseData.movement = movement;
@@ -1508,6 +1523,7 @@ export const createFileFromReceipt = async (req, res, next) => {
     receipt.attachmentRemarks = String(remarks || 'File created from receipt').trim();
     receipt.status = 'attached';
     await receipt.save();
+    await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_ATTACHED', details: `File ${doc.fileNumber}`, req });
 
     await recordDocumentLog({
       fileId: doc._id,
@@ -1603,10 +1619,87 @@ export const closeReceipt = async (req, res, next) => {
       }
     }
 
+    await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_CLOSED', details: String(remarks).trim(), req });
+
     res.status(200).json({
       success: true,
       message: `Receipt '${receipt.receiptNumber}' closed successfully`,
       data: receipt,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/receipts/logs
+ * Search activity across receipts within the caller's role scope.
+ */
+export const getAllReceiptLogs = async (req, res, next) => {
+  try {
+    const { page, pageSize, skip } = getPaginationParams(req.query, 20, 100);
+    let filters;
+    try {
+      filters = buildReceiptLogFilters(req.query);
+    } catch (error) {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+    let scope;
+    if (filters.receiptId) {
+      const receipt = await Receipt.findById(filters.receiptId);
+      if (!receipt) return res.status(404).json({ success: false, message: 'Receipt not found' });
+      const userId = req.user.id || req.user._id;
+      if (!canReadReceiptLogs(req.user, receipt)) {
+        const participation = await ReceiptInboxItem.exists({
+          receiptId: receipt._id, recipientUserId: userId, isRecalled: false,
+        });
+        if (!participation) return res.status(403).json({ success: false, message: 'Access denied' });
+      }
+      scope = {};
+    } else {
+      scope = await receiptLogScope(req.user);
+    }
+    const sort = req.query.sort || req.query.sortBy || 'newest';
+    const order = sort === 'oldest' || sort === 'asc' ? 1 : -1;
+    if (!scope) return res.status(200).json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    const filter = { $and: [scope, filters] };
+    const [total, data] = await Promise.all([
+      ReceiptLog.countDocuments(filter),
+      ReceiptLog.find(filter).sort({ timestamp: order, _id: order }).skip(skip).limit(pageSize),
+    ]);
+    return res.status(200).json({
+      ...formatPaginatedResponse({ total, page, pageSize, data }),
+      timeRangeApplied: req.query.timeRange || 'all_time',
+      sortOrder: order === 1 ? 'oldest' : 'newest',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const reopenReceipt = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { remarks } = req.body || {};
+    if (!isValidObjectId(id)) return res.status(400).json({ success: false, message: 'Invalid receipt id' });
+    const receipt = await Receipt.findById(id);
+    if (!receipt) return res.status(404).json({ success: false, message: 'Receipt not found' });
+    const userId = req.user.id || req.user._id;
+    const validationError = validateReceiptReopening(receipt, userId, remarks);
+    if (validationError) return res.status(validationError.status).json({ success: false, message: validationError.message });
+    const reopened = await Receipt.findOneAndUpdate(
+      { _id: id, status: 'closed', currentHolderId: receipt.currentHolderId || null },
+      { $set: { status: 'inbox', currentHolderId: userId } },
+      { new: true, runValidators: true }
+    );
+    if (!reopened) return res.status(409).json({ success: false, message: 'Receipt changed concurrently' });
+    await recordReceiptLog({ receipt: reopened, user: req.user, action: 'RECEIPT_REOPENED', details: remarks.trim(), req });
+    await ReceiptInboxItem.updateMany(
+      { receiptId: id, recipientUserId: userId, deliveryType: 'TO', isArchived: true, isRecalled: false },
+      { $set: { isArchived: false, archivedAt: null } }
+    );
+    return res.status(200).json({
+      success: true, message: `Receipt '${reopened.receiptNumber}' reopened successfully`, data: reopened,
     });
   } catch (error) {
     next(error);
@@ -1738,6 +1831,8 @@ export const recallReceiptForward = async (req, res, next) => {
     }
     await receipt.save();
 
+    await recordReceiptLog({ receipt, user: req.user, action: 'RECEIPT_RECALLED', details: `Movement ${movement._id}`, req });
+
     const targetUsers = [
       movement.toUserId,
       ...(Array.isArray(movement.ccUsers) ? movement.ccUsers : []),
@@ -1787,4 +1882,6 @@ export default {
   getReceiptMovements,
   createFileFromReceipt,
   closeReceipt,
+  reopenReceipt,
+  getAllReceiptLogs,
 };
