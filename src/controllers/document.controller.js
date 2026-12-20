@@ -1,3 +1,4 @@
+import { canViewPart } from './document.part.controller.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import mongoose from 'mongoose';
@@ -1720,6 +1721,14 @@ export const getDocumentById = async (req, res, next) => {
         success: false,
         message: 'Document not found',
       });
+    }
+
+    if (!document.parentDocumentId && document.documentKind !== 'part') {
+      const linked = await Document.find({ parentDocumentId: id, documentKind: 'part' })
+        .select('_id fileNumber compNo partNumber title status registrationDate createdAt')
+        .sort({ partNumber: 1 }).lean();
+      document.parts = [];
+      for (const part of linked) if (await canViewPart(req, part._id)) document.parts.push(part);
     }
 
     res.status(200).json({

@@ -1,3 +1,4 @@
+import { createPart } from '../controllers/document.part.controller.js';
 import { Router } from 'express';
 import {
   parkFile,
@@ -278,6 +279,8 @@ router.delete('/:id/files/:fileId', checkDocumentAccess('canView'), deleteDocume
 // 5.7 Personal Virtual Sticky Notes
 router.post('/:id/virtual-stickies', checkDocumentAccess('canView'), createVirtualSticky);
 router.get('/:id/virtual-stickies', checkDocumentAccess('canView'), getVirtualStickies);
+
+router.post('/:id/parts', checkPermission('canCreateFile'), checkDocumentAccess('canView'), createPart);
 
 // 6. Replicas / Suggested Changes
 router.post(
