@@ -778,10 +778,10 @@ export const searchAndListDocuments = async (req, res, next) => {
     } = req.query;
 
     const cleanScope = scope !== undefined ? String(scope).trim().toLowerCase() : '';
-    if (cleanScope && !['inbox', 'sent', 'created'].includes(cleanScope)) {
+    if (cleanScope && !['inbox', 'sent', 'created', 'closing'].includes(cleanScope)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created'",
+        message: "Invalid scope. Allowed values: 'inbox', 'sent', 'created', 'closing'",
       });
     }
 
@@ -797,7 +797,12 @@ export const searchAndListDocuments = async (req, res, next) => {
     const query = {};
 
     // 1. Base status & scalar filters
-    if (includeWithdrawn !== 'true') {
+    if (cleanScope === 'closing') {
+      query.status =
+        includeWithdrawn !== 'true'
+          ? { $nin: ['withdrawn', 'archived'] }
+          : { $ne: 'archived' };
+    } else if (includeWithdrawn !== 'true') {
       query.status = { $ne: 'withdrawn' };
     }
 
@@ -1074,6 +1079,48 @@ export const searchAndListDocuments = async (req, res, next) => {
             createdAt: 1,
             ...(isAdminRole ? { createdBy: 1 } : {}),
             ...reviewDecisionProjection,
+          },
+        },
+      ];
+    } else if (cleanScope === 'closing') {
+      paginatedDataStages = [
+        { $sort: sortOptions },
+        { $skip: skip },
+        { $limit: pageSize },
+        {
+          $lookup: {
+            from: 'documentforwards',
+            let: { docId: '$_id' },
+            pipeline: [
+              { $match: { $expr: { $eq: ['$documentId', '$$docId'] } } },
+              { $sort: { updatedAt: -1 } },
+              { $limit: 1 },
+              { $project: { _id: 0, updatedAt: 1 } },
+            ],
+            as: '_lastForward',
+          },
+        },
+        { $unwind: { path: '$_lastForward', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'users',
+            localField: 'createdBy',
+            foreignField: '_id',
+            as: 'createdBy',
+            pipeline: [{ $project: { _id: 1, name: 1, designation: 1 } }],
+          },
+        },
+        { $unwind: { path: '$createdBy', preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            _id: 1,
+            nature: 1,
+            compNo: 1,
+            fileNumber: 1,
+            subject: 1,
+            lastMovement: { $ifNull: ['$_lastForward.updatedAt', '$updatedAt'] },
+            createdBy: 1,
+            createdAt: 1,
           },
         },
       ];
@@ -2922,9 +2969,27 @@ export const withdrawFile = async (req, res, next) => {
 };
 
 
+const MAX_BULK_ARCHIVE_IDS = 100;
+
+const canUserArchiveDocument = (document, user) => {
+  const currentUserId = (user.id || user._id)?.toString();
+  const isCreator =
+    Boolean(document.createdBy && currentUserId) &&
+    document.createdBy.toString() === currentUserId;
+  const isSuperAdmin = user.role === 'super_admin';
+  const isSameDepartment =
+    Boolean(document.departmentId && user.departmentId) &&
+    document.departmentId.toString() === user.departmentId.toString();
+  const isOriginDeptAdmin = user.role === 'department_admin' && isSameDepartment;
+  const hasDeptApprovalPermission =
+    Boolean(user.permissions?.canViewApprovals) && isSameDepartment;
+
+  return isCreator || isSuperAdmin || isOriginDeptAdmin || hasDeptApprovalPermission;
+};
+
 /**
  * 14.1 Archive & Preserve Document (Update Preserved Document)
- * Admin / Creator
+ * Admin / Creator / Same-department user with canViewApprovals
  * PATCH /api/documents/:id/archive (alias: /api/documents/:id/preserve)
  */
 export const archiveDocument = async (req, res, next) => {
@@ -2937,6 +3002,17 @@ export const archiveDocument = async (req, res, next) => {
       });
     }
 
+    const preservationNotes =
+      typeof req.body?.preservationNotes === 'string'
+        ? req.body.preservationNotes.trim()
+        : '';
+    if (!preservationNotes) {
+      return res.status(400).json({
+        success: false,
+        message: 'preservationNotes is required',
+      });
+    }
+
     const document = req.document || (await Document.findById(documentId));
     if (!document) {
       return res.status(404).json({
@@ -2945,31 +3021,22 @@ export const archiveDocument = async (req, res, next) => {
       });
     }
 
-    const currentUserId = req.user.id || req.user._id;
-    const isCreator = document.createdBy && document.createdBy.toString() === currentUserId.toString();
-    const isSuperAdmin = req.user.role === 'super_admin';
-    const isDeptAdmin =
-      req.user.role === 'department_admin' &&
-      document.departmentId &&
-      req.user.departmentId &&
-      document.departmentId.toString() === req.user.departmentId.toString();
-
-    if (!isCreator && !isSuperAdmin && !isDeptAdmin) {
+    if (!canUserArchiveDocument(document, req.user)) {
       return res.status(403).json({
         success: false,
-        message: 'Only the document creator, originating Department Admin, or Super Admin can archive this document',
+        message:
+          'Only the document creator, originating Department Admin, Super Admin, or a same-department user with approval permission can archive this document',
       });
     }
 
-    const { preservedDate, preservationNotes, status } = req.body;
+    const currentUserId = req.user.id || req.user._id;
+    const { status } = req.body || {};
 
-    // Transition status to archived (or update preservation metadata)
+    // Transition status to archived with server-generated preservedDate
     document.status = status || 'archived';
-    document.preservedDate = preservedDate ? new Date(preservedDate) : (document.preservedDate || new Date());
+    document.preservedDate = new Date();
     document.preservedBy = currentUserId;
-    if (preservationNotes !== undefined) {
-      document.preservationNotes = (preservationNotes || '').trim();
-    }
+    document.preservationNotes = preservationNotes;
 
     await document.save();
 
@@ -2978,7 +3045,7 @@ export const archiveDocument = async (req, res, next) => {
       fileNumber: document.fileNumber || '',
       user: req.user,
       action: 'DOCUMENT_ARCHIVED',
-      details: `Document '${document.title}' (File No: ${document.fileNumber || 'N/A'}) archived and preserved by ${req.user.name || req.user.email}${document.preservationNotes ? ` (Notes: ${document.preservationNotes})` : ''}`,
+      details: `Document '${document.title}' (File No: ${document.fileNumber || 'N/A'}) archived and preserved by ${req.user.name || req.user.email} (Notes: ${document.preservationNotes})`,
       req,
     });
 
@@ -2986,6 +3053,177 @@ export const archiveDocument = async (req, res, next) => {
       success: true,
       message: 'Document successfully archived and marked as preserved',
       data: document,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+/**
+ * 14.1b Bulk Archive & Preserve Documents
+ * Admin / Creator / Same-department user with canViewApprovals
+ * PATCH /api/documents/archive
+ */
+export const bulkArchiveDocuments = async (req, res, next) => {
+  try {
+    const rawDocumentIds = req.body?.documentIds;
+    if (!Array.isArray(rawDocumentIds) || rawDocumentIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'documentIds must be a non-empty array of document IDs',
+      });
+    }
+
+    const preservationNotes =
+      typeof req.body?.preservationNotes === 'string'
+        ? req.body.preservationNotes.trim()
+        : '';
+    if (!preservationNotes) {
+      return res.status(400).json({
+        success: false,
+        message: 'preservationNotes is required',
+      });
+    }
+
+    const uniqueIdStrings = [];
+    const seenIds = new Set();
+    const invalidIds = [];
+
+    for (const rawId of rawDocumentIds) {
+      const idStr = typeof rawId === 'string' ? rawId.trim() : String(rawId || '');
+      if (!isValidObjectId(idStr)) {
+        invalidIds.push(rawId);
+        continue;
+      }
+      if (!seenIds.has(idStr)) {
+        seenIds.add(idStr);
+        uniqueIdStrings.push(idStr);
+      }
+    }
+
+    if (invalidIds.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'One or more document IDs are invalid',
+        invalidIds,
+      });
+    }
+
+    if (uniqueIdStrings.length > MAX_BULK_ARCHIVE_IDS) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot archive more than ${MAX_BULK_ARCHIVE_IDS} documents at once`,
+      });
+    }
+
+    const uniqueObjectIds = uniqueIdStrings.map((id) => new mongoose.Types.ObjectId(id));
+    const documents = await Document.find({ _id: { $in: uniqueObjectIds } })
+      .select('_id title fileNumber createdBy departmentId status')
+      .lean();
+
+    const documentById = new Map(documents.map((doc) => [doc._id.toString(), doc]));
+
+    const archivableDocs = [];
+    const alreadyArchivedIds = [];
+    const unauthorizedIds = [];
+    const notFoundIds = [];
+
+    for (const idStr of uniqueIdStrings) {
+      const doc = documentById.get(idStr);
+      if (!doc) {
+        notFoundIds.push(idStr);
+        continue;
+      }
+      if (!canUserArchiveDocument(doc, req.user)) {
+        unauthorizedIds.push(idStr);
+        continue;
+      }
+      if (doc.status === 'archived') {
+        alreadyArchivedIds.push(idStr);
+        continue;
+      }
+      archivableDocs.push(doc);
+    }
+
+    const currentUserId = req.user.id || req.user._id;
+    const preservedDate = new Date();
+    const archivedIds = [];
+
+    if (archivableDocs.length > 0) {
+      const archivableObjectIds = archivableDocs.map((doc) => doc._id);
+      const updateResult = await Document.updateMany(
+        { _id: { $in: archivableObjectIds }, status: { $ne: 'archived' } },
+        {
+          $set: {
+            status: 'archived',
+            preservedDate,
+            preservedBy: currentUserId,
+            preservationNotes,
+          },
+        }
+      );
+
+      if (updateResult?.modifiedCount > 0 || updateResult?.acknowledged !== false) {
+        for (const doc of archivableDocs) {
+          archivedIds.push(doc._id.toString());
+        }
+      }
+
+      try {
+        let userDeptId = req.user.departmentId || null;
+        let userDeptName = req.user.departmentName || '';
+        if (userDeptId && !userDeptName) {
+          if (typeof userDeptId === 'object' && userDeptId?.name) {
+            userDeptName = userDeptId.name;
+            userDeptId = userDeptId._id;
+          } else {
+            const dept = await Department.findById(userDeptId).select('name').lean();
+            if (dept) userDeptName = dept.name;
+          }
+        }
+
+        const clientIp =
+          req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() ||
+          req.ip ||
+          req.socket?.remoteAddress ||
+          '127.0.0.1';
+        const actorLabel = req.user.name || req.user.email || 'User';
+
+        const logEntries = archivableDocs.map((doc) => ({
+          fileId: doc._id,
+          fileNumber: doc.fileNumber || '',
+          userId: currentUserId,
+          userName: actorLabel,
+          userRole: req.user.role || 'employee',
+          departmentId: userDeptId,
+          departmentName: userDeptName,
+          action: 'DOCUMENT_ARCHIVED',
+          details: `Document '${doc.title}' (File No: ${doc.fileNumber || 'N/A'}) archived and preserved by ${actorLabel} (Notes: ${preservationNotes})`,
+          ipAddress: clientIp,
+          timestamp: preservedDate,
+        }));
+
+        await DocumentLog.insertMany(logEntries, { ordered: false });
+      } catch (logError) {
+        console.error('Failed to write bulk archive document audit logs:', logError.message);
+      }
+    }
+
+    const requestedCount = uniqueIdStrings.length;
+    const archivedCount = archivedIds.length;
+
+    return res.status(200).json({
+      success: true,
+      message: `Bulk archive completed: ${archivedCount} archived, ${alreadyArchivedIds.length} already archived, ${unauthorizedIds.length} unauthorized, ${notFoundIds.length} not found`,
+      data: {
+        requestedCount,
+        archivedCount,
+        archivedIds,
+        alreadyArchivedIds,
+        unauthorizedIds,
+        notFoundIds,
+      },
     });
   } catch (error) {
     next(error);

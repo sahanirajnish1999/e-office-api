@@ -529,6 +529,65 @@ export const buildDocumentScopePipelineStages = ({
         },
       }
     );
+  } else if (scope === 'closing') {
+    const targetOr = [
+      { targetUserId: userObjId },
+      ...(targetDeptObjId ? [{ targetDepartmentId: targetDeptObjId, targetUserId: null }] : []),
+    ];
+    stages.push(
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                forwardedBy: userObjId,
+                status: { $in: ['sent', 'resend', 'receive'] },
+                isDeletedForDept: false,
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_closingCreatedSentFwds',
+        },
+      },
+      {
+        $lookup: {
+          from: 'documentforwards',
+          let: { docId: '$_id' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$documentId', '$$docId'] },
+                isDeletedForDept: false,
+                isCompleted: { $ne: true },
+                $or: [
+                  { $and: [{ status: { $in: ['sent', 'resend'] } }, { $or: targetOr }] },
+                  { $and: [{ status: 'receive' }, { $or: [{ receivedBy: userObjId }, ...targetOr] }] },
+                ],
+              },
+            },
+            { $group: { _id: '$status' } },
+          ],
+          as: '_scopeInbox',
+        },
+      },
+      {
+        $match: {
+          $or: [
+            {
+              createdBy: userObjId,
+              '_closingCreatedSentFwds.0': { $exists: false },
+            },
+            { '_scopeInbox._id': { $in: ['sent', 'resend'] } },
+            { currentHolderId: userObjId, '_scopeInbox._id': 'receive' },
+          ],
+        },
+      }
+    );
   } else if (scope === 'sent') {
     stages.push(
       {

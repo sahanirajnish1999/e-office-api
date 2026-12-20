@@ -23,6 +23,7 @@ import {
   getMyDocumentCounts,
   searchAndListDocumentsAlphabetical,
   archiveDocument,
+  bulkArchiveDocuments,
   listArchivedDocuments,
   upsertDocumentContact,
   getAvailableReceiptsForDocument,
@@ -129,6 +130,7 @@ router.get('/files/counts', getUnifiedDocumentCounts);
 router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts);
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
 router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments);
+router.patch('/archive', bulkArchiveDocuments);
 router.get('/forward/pending-receipt', getPendingReceiptForwards);
 router.get(
   '/:id',
@@ -286,7 +288,7 @@ router.patch(
 // 7. Deletions, Retention & Withdrawals
 router.patch('/:id/review', checkDocumentAccess('canView'), reviewDocument);
 router.patch('/:id/withdraw', checkPermission('canWithdrawFile'), checkDocumentAccess('canView'), withdrawFile);
-router.patch('/:id/archive', checkDocumentAccess('canView'), archiveDocument);
+router.patch('/:id/archive', archiveDocument);
 router.delete('/:id/my-access', checkPermission('canDeletePartial'), checkDocumentAccess('canView'), employeeSelfDelete);
 router.delete(
   '/:id/department',
