@@ -18,6 +18,7 @@ import { Notification } from '../models/notification.model.js';
 import { DOCUMENT_OPTIONS } from '../config/document.options.js';
 import { getDocumentFileCounts } from './document.file.controller.js';
 import { recordDocumentLog } from '../utils/document.logger.js';
+import { excludeParkedDocuments, parkingLogVisibility } from '../utils/document.parking.util.js';
 import { sendDocumentForwardNotification } from '../utils/mail.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../utils/pagination.util.js';
 import { moveToDocumentFolder, removeDocumentFolder } from '../utils/file.util.js';
@@ -1295,6 +1296,7 @@ export const searchAndListDocuments = async (req, res, next) => {
     // Optimized Single-Roundtrip Aggregation Pipeline with $lookup scoping & $facet
     const [result] = await Document.aggregate([
       ...scopeStages,
+      ...(cleanScope === 'inbox' ? excludeParkedDocuments(userObjId) : []),
       ...reviewFilterStages,
       {
         $facet: {
@@ -3578,7 +3580,23 @@ const buildDocumentLogRoleMatch = async (user, requestedDepartmentId = null, req
       };
     }
 
-    return { empty: false, match: { departmentId: { $in: ministryDeptIds } } };
+    const selfId = (user?.id || user?._id)?.toString();
+    const selfUserObjId =
+      selfId && mongoose.Types.ObjectId.isValid(selfId)
+        ? new mongoose.Types.ObjectId(selfId)
+        : null;
+
+    return {
+      empty: false,
+      match: selfUserObjId
+        ? {
+            $or: [
+              { departmentId: { $in: ministryDeptIds } },
+              { departmentId: null, userId: selfUserObjId },
+            ],
+          }
+        : { departmentId: { $in: ministryDeptIds } },
+    };
   }
 
   if (role === 'department_admin') {
@@ -3645,6 +3663,8 @@ export const getDocumentLogs = async (req, res, next) => {
       );
     }
 
+    const rawUserId = req.user?.id || req.user?._id;
+    const logUserId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : null;
     const pipeline = [
       {
         $match: {
@@ -3652,6 +3672,7 @@ export const getDocumentLogs = async (req, res, next) => {
           ...roleScope.match,
         },
       },
+      { $match: parkingLogVisibility(logUserId) },
     ];
 
     // Stage 3: Facet for single-query pagination + field projection (_id -> id)
@@ -3823,8 +3844,11 @@ export const getAllDocumentLogs = async (req, res, next) => {
     const sortOrder = sortParam === 'oldest' || sortParam === 'asc' ? 1 : -1;
 
     // 6. Single aggregation with $facet for pagination + count in 1 round trip
+    const rawUserId = req.user?.id || req.user?._id;
+    const logUserId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : null;
     const [result] = await DocumentLog.aggregate([
       { $match: query },
+      { $match: parkingLogVisibility(logUserId) },
       { $sort: { timestamp: sortOrder } },
       {
         $facet: {
@@ -4100,8 +4124,12 @@ export const searchAndListDocumentsAlphabetical = async (req, res, next) => {
     const baseMatch = andConditions.length > 0 ? { $and: andConditions } : {};
     const targetUserName = (accessUserName || accessorName || userName || '').trim();
 
+    const inboxOnly = String(req.query.scope || '').trim().toLowerCase() === 'inbox';
+    const rawUserId = req.user.id || req.user._id;
+    const parkingUserId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : rawUserId;
     const scopeStages = buildDocumentScopePipelineStages({
       user: req.user,
+      ...(inboxOnly ? { scope: 'inbox', includeCurrentHolder: true, employeeOwnScopeOnly: true } : {}),
       baseMatch,
       departmentId,
       accessorId,
@@ -4124,6 +4152,7 @@ export const searchAndListDocumentsAlphabetical = async (req, res, next) => {
     // 8. Single-Roundtrip Aggregation Pipeline with $lookup scoping & $facet
     const [result] = await Document.aggregate([
       ...scopeStages,
+      ...(inboxOnly ? excludeParkedDocuments(parkingUserId) : []),
       {
         $facet: {
           totalCount: [{ $count: 'total' }],

@@ -1,5 +1,11 @@
 import { Router } from 'express';
 import {
+  parkFile,
+  listParkedFiles,
+  updateParkingDueDate,
+  unparkFile,
+} from '../controllers/document.parking.controller.js';
+import {
   createDocument,
   updateDocument,
   getDocumentById,
@@ -95,6 +101,12 @@ const router = Router();
 
 // All document operations require authentication
 router.use(authenticateToken);
+
+// Keep the static route before /:id.
+router.get('/parked', checkPermission('canViewMyFiles'), listParkedFiles);
+router.post('/:id/park', checkDocumentAccess('canView'), parkFile);
+router.patch('/:id/parking/due-date', checkDocumentAccess('canView'), updateParkingDueDate);
+router.post('/:id/unpark', checkDocumentAccess('canView'), unparkFile);
 
 // 1. Upload & List
 router.post(
