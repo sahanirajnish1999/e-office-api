@@ -3249,6 +3249,58 @@ export const bulkArchiveDocuments = async (req, res, next) => {
 
 
 /**
+ * Reopen archived documents. Uses the same per-document authorization as bulk archive.
+ * PATCH /api/documents/reopen
+ */
+export const bulkReopenDocuments = async (req, res, next) => {
+  try {
+    const rawIds = req.body?.documentIds;
+    if (!Array.isArray(rawIds) || !rawIds.length)
+      return res.status(400).json({ success: false, message: 'documentIds must be a non-empty array' });
+    const ids = [...new Set(rawIds.map((id) => typeof id === 'string' ? id.trim().toLowerCase() : ''))];
+    if (ids.some((id) => !isValidObjectId(id)))
+      return res.status(400).json({ success: false, message: 'One or more document IDs are invalid' });
+    if (ids.length > MAX_BULK_ARCHIVE_IDS)
+      return res.status(400).json({ success: false, message: `Cannot reopen more than ${MAX_BULK_ARCHIVE_IDS} documents at once` });
+    if (req.body?.remarks !== undefined && typeof req.body.remarks !== 'string')
+      return res.status(400).json({ success: false, message: 'remarks must be text' });
+
+    const docs = await Document.find({ _id: { $in: ids } })
+      .select('_id title fileNumber createdBy departmentId status').lean();
+    const byId = new Map(docs.map((doc) => [String(doc._id), doc]));
+    const reopenedIds = [], notArchivedIds = [], unauthorizedIds = [], notFoundIds = [], logFailedIds = [];
+    const remarks = (req.body?.remarks || '').trim();
+    for (const id of ids) {
+      const doc = byId.get(id);
+      if (!doc) { notFoundIds.push(id); continue; }
+      if (!canUserArchiveDocument(doc, req.user)) { unauthorizedIds.push(id); continue; }
+      if (doc.status !== 'archived') { notArchivedIds.push(id); continue; }
+      const reopened = await Document.findOneAndUpdate(
+        { _id: doc._id, status: 'archived' },
+        { $set: { status: 'active' } },
+        { new: true }
+      );
+      if (!reopened) { notArchivedIds.push(id); continue; }
+      reopenedIds.push(id);
+      const logged = await recordDocumentLog({
+        fileId: doc._id, fileNumber: doc.fileNumber || '', user: req.user,
+        action: 'DOCUMENT_REOPENED',
+        details: `Document reopened${remarks ? `. Remarks: ${remarks}` : ''}`, req,
+      });
+      if (!logged) logFailedIds.push(id);
+    }
+    return res.status(200).json({
+      success: true, message: `Bulk reopen completed: ${reopenedIds.length} reopened`,
+      data: { requestedCount: ids.length, reopenedCount: reopenedIds.length, reopenedIds,
+        notArchivedIds, unauthorizedIds, notFoundIds, logFailedIds },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+/**
  * 14.2 List Archived & Preserved Documents (Paginated)
  * GET /api/documents/archived (alias: /api/documents/preserved)
  */

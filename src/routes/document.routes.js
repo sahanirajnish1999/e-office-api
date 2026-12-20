@@ -32,6 +32,7 @@ import {
   searchAndListDocumentsAlphabetical,
   archiveDocument,
   bulkArchiveDocuments,
+  bulkReopenDocuments,
   listArchivedDocuments,
   upsertDocumentContact,
   getAvailableReceiptsForDocument,
@@ -145,6 +146,7 @@ router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts)
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
 router.get('/archived', checkPermission('canViewMyFiles'), listArchivedDocuments);
 router.patch('/archive', bulkArchiveDocuments);
+router.patch('/reopen', bulkReopenDocuments);
 router.get('/forward/pending-receipt', getPendingReceiptForwards);
 router.get(
   '/:id',
