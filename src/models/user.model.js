@@ -88,6 +88,7 @@ const userSchema = new mongoose.Schema(
     permissions: {
       canViewDashboard:       { type: Boolean, default: true },
       canViewMyFiles:         { type: Boolean, default: true },
+      canCreateVolume:        { type: Boolean },
       canCreateFile:          { type: Boolean, default: false },
       canUploadDocuments:     { type: Boolean, default: false },
       canCreateReplica:       { type: Boolean, default: true },

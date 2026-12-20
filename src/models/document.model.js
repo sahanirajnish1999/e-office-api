@@ -12,9 +12,10 @@ const documentSchema = new mongoose.Schema(
       uppercase: true,
       index: true,
     },
-    documentKind: { type: String, enum: ['main', 'part'], default: 'main' },
+    documentKind: { type: String, enum: ['main', 'part', 'volume'], default: 'main' },
     parentDocumentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Document', default: null, index: true },
     partNumber: { type: Number, default: null, min: 1 },
+    volumeNumber: { type: Number, min: 1 },
     compNo: {
       type: String,
       trim: true,
@@ -249,6 +250,11 @@ documentSchema.virtual('contactDetails', {
 documentSchema.index(
   { parentDocumentId: 1, partNumber: 1 },
   { unique: true, partialFilterExpression: { documentKind: 'part' } }
+);
+
+documentSchema.index(
+  { parentDocumentId: 1, volumeNumber: 1 },
+  { unique: true, partialFilterExpression: { documentKind: 'volume' } }
 );
 
 // Indexes for fast searching and multi-attribute filtering

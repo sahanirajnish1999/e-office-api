@@ -1,3 +1,4 @@
+import { createVolume } from '../controllers/document.volume.controller.js';
 import { createPart } from '../controllers/document.part.controller.js';
 import { Router } from 'express';
 import {
@@ -279,6 +280,8 @@ router.delete('/:id/files/:fileId', checkDocumentAccess('canView'), deleteDocume
 // 5.7 Personal Virtual Sticky Notes
 router.post('/:id/virtual-stickies', checkDocumentAccess('canView'), createVirtualSticky);
 router.get('/:id/virtual-stickies', checkDocumentAccess('canView'), getVirtualStickies);
+
+router.post('/:id/volumes', checkDocumentAccess('canView'), createVolume);
 
 router.post('/:id/parts', checkPermission('canCreateFile'), checkDocumentAccess('canView'), createPart);
 

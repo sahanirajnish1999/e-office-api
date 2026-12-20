@@ -1729,6 +1729,12 @@ export const getDocumentById = async (req, res, next) => {
         .sort({ partNumber: 1 }).lean();
       document.parts = [];
       for (const part of linked) if (await canViewPart(req, part._id)) document.parts.push(part);
+      const volumes = await Document.find({ parentDocumentId: id, documentKind: 'volume' })
+        .select('_id fileNumber compNo volumeNumber title status registrationDate createdAt')
+        .sort({ volumeNumber: 1 }).lean();
+      const visibleVolumes = [];
+      for (const volume of volumes) if (await canViewPart(req, volume._id)) visibleVolumes.push(volume);
+      if (visibleVolumes.length) document.volumes = visibleVolumes;
     }
 
     res.status(200).json({

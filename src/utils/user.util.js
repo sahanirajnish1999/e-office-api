@@ -59,6 +59,7 @@ export const VALID_PERMISSIONS = [
   'canViewDashboard',
   'canViewMyFiles',
   'canCreateFile',
+  'canCreateVolume',
   'canUploadDocuments',
   'canCreateReplica',
   'canHighlightDocuments',
