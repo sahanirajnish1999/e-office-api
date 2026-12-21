@@ -45,6 +45,7 @@ export const generateSignatureStampPng = async ({
   ministryName = '',
   signatoryLabel = 'Executive Signatory',
   signedAt = new Date(),
+  outputDirectory = null,
 }) => {
   const safeName = escapeXml(signerName || 'Authorized Signatory');
   const initials = escapeXml(getInitials(signerName));
@@ -84,7 +85,7 @@ export const generateSignatureStampPng = async ({
 </svg>`.trim();
 
   const baseUploadDir = path.resolve(process.cwd(), appConfig.uploadDir || 'uploads');
-  const targetDir = path.join(baseUploadDir, 'uploaded-files', documentId.toString(), 'signatures');
+  const targetDir = outputDirectory || path.join(baseUploadDir, 'uploaded-files', documentId.toString(), 'signatures');
   if (!fs.existsSync(targetDir)) {
     fs.mkdirSync(targetDir, { recursive: true });
   }
@@ -93,6 +94,8 @@ export const generateSignatureStampPng = async ({
   const destPath = path.join(targetDir, filename);
 
   await sharp(Buffer.from(svg)).png().toFile(destPath);
+
+  if (outputDirectory) return destPath;
 
   return `/uploads/uploaded-files/${documentId.toString()}/signatures/${filename}`;
 };

@@ -6,12 +6,12 @@ import { appConfig } from '../../config/app.config.js';
 import { handleMulterError } from '../shared/upload.middleware.js';
 
 const publicRoot = path.resolve(appConfig.uploadDir || 'uploads');
-const privateRoot = path.resolve(publicRoot, '..', path.basename(publicRoot) + '-private', 'receipt-acknowledgements');
-fs.mkdirSync(privateRoot, { recursive: true, mode: 0o700 });
+export const acknowledgementPrivateRoot = path.resolve(publicRoot, '..', path.basename(publicRoot) + '-private', 'receipt-acknowledgements');
+fs.mkdirSync(acknowledgementPrivateRoot, { recursive: true, mode: 0o700 });
 
 const upload = multer({
   storage: multer.diskStorage({
-    destination: privateRoot,
+    destination: acknowledgementPrivateRoot,
     filename: (_req, _file, cb) => cb(null, randomUUID() + '.pdf'),
   }),
   limits: { fileSize: 25 * 1024 * 1024, files: 1 },

@@ -29,7 +29,7 @@ const loadReceipt = async (req, res, id) => {
   return receipt;
 };
 
-const loadAck = async (req, res) => {
+export const loadAck = async (req, res) => {
   if (!isValidObjectId(req.params.id)) { fail(res, 400, 'Invalid acknowledgement ID'); return null; }
   const ack = await Ack.findById(req.params.id);
   if (!ack) { fail(res, 404, 'Acknowledgement not found'); return null; }
@@ -101,7 +101,7 @@ export const listAcknowledgements = async (req, res, next) => {
     const filter = { receiptId: { $in: receipts }, status: 'created' };
     const [total, data] = await Promise.all([
       Ack.countDocuments(filter),
-      Ack.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(pageSize).lean(),
+      Ack.find(filter).select('-digitalSignature.otpHash -digitalSignature.otpExpiresAt -digitalSignature.imagePath -digitalSignature.attempts -attachment.filePath -signature.filePath').sort({ createdAt: -1, _id: -1 }).skip(skip).limit(pageSize).lean(),
     ]);
     return res.json(formatPaginatedResponse({ total, page, pageSize, data }));
   } catch (error) { next(error); }
@@ -173,7 +173,15 @@ export const signAcknowledgement = async (req, res, next) => {
   try {
     const ack = await loadAck(req, res);
     if (!ack) return;
-    if (req.body?.mode !== 'ink') return fail(res, 501, 'DSC/eSign provider integration is unavailable');
+    const mode = req.body?.mode;
+    if (!['ink', 'otp'].includes(mode)) return fail(res, 400, 'Signing mode must be ink or otp');
+    if (mode === 'otp') {
+      const digital = ack.digitalSignature;
+      if (!isValidObjectId(req.body?.signatureId) || !digital?.isVerified ||
+        !digital.imagePath || digital._id.toString() !== req.body.signatureId || digital.userId.toString() !== userIdOf(req).toString()) {
+        return fail(res, 403, 'A verified signature belonging to this user is required');
+      }
+    }
     if (!req.file) return fail(res, 400, 'Signed PDF is required');
     const file = await open(req.file.path, 'r');
     try {
@@ -181,9 +189,16 @@ export const signAcknowledgement = async (req, res, next) => {
       const { bytesRead } = await file.read(header, 0, 5, 0);
       if (bytesRead !== 5 || header.toString() !== '%PDF-') return fail(res, 400, 'Invalid PDF file');
     } finally { await file.close(); }
+    const filter = { _id: ack._id, status: 'created' };
+    if (mode === 'otp') {
+      filter['digitalSignature._id'] = ack.digitalSignature._id;
+      filter['digitalSignature.isVerified'] = true;
+      filter['digitalSignature.userId'] = userIdOf(req);
+    }
     const updated = await Ack.findOneAndUpdate(
-      { _id: ack._id, status: 'created' },
-      { $set: { status: 'signed', signature: { mode: 'ink', filePath: req.file.path, fileUrl: fileUrl(ack._id), signedAt: new Date(), signedBy: userIdOf(req) } } },
+      filter,
+      { $set: { status: 'signed', signature: { mode, signatureId: mode === 'otp' ? ack.digitalSignature._id : null,
+        filePath: req.file.path, fileUrl: fileUrl(ack._id), signedAt: new Date(), signedBy: userIdOf(req) } } },
       { new: true, runValidators: true }
     );
     if (!updated) return fail(res, 409, 'Acknowledgement is no longer editable');
