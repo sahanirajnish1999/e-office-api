@@ -89,12 +89,13 @@ export const getMailTransporter = async () => {
   return transporter;
 };
 
-export const sendMail = async ({ to, cc, subject, text, html }) => {
+export const sendMail = async ({ to, cc, subject, text, html, attachments }) => {
   const mailer = await getMailTransporter();
   const info = await mailer.sendMail({
     from: '"Enterprise Management" <no-reply@example.com>',
     to,
     ...(cc ? { cc } : {}),
+    ...(attachments ? { attachments } : {}),
     subject,
     text,
     html,

@@ -30,6 +30,8 @@ export const validateAcknowledgementRecipients = (items) => {
       r.deliveryModes.some((m) => !['postal', 'email', 'sms', 'eoffice'].includes(m)))) {
       return 'Invalid deliveryModes';
     }
+    if (r.emailSubject != null && (typeof r.emailSubject !== 'string' || r.emailSubject.length > 300 || /[\r\n]/.test(r.emailSubject))) return 'Invalid email subject';
+    if (r.emailMessage != null && (typeof r.emailMessage !== 'string' || r.emailMessage.length > 100000)) return 'Invalid email message';
     if (r.deliveryModes?.includes('email') && !r.email) return 'Email delivery requires an email';
     if (r.deliveryModes?.includes('sms') && !r.mobile) return 'SMS delivery requires a mobile number';
   }

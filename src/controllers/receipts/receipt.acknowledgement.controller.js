@@ -9,6 +9,7 @@ import { ReceiptAcknowledgement as Ack } from '../../models/receipts/receipt.ack
 import { ReceiptAcknowledgementRecipient as Recipient } from '../../models/receipts/receipt.acknowledgement.recipient.model.js';
 import { User } from '../../models/users/user.model.js';
 import { Notification } from '../../models/notifications/notification.model.js';
+import { sendMail } from '../../utils/shared/mail.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../../utils/shared/pagination.util.js';
 import { isValidObjectId } from '../../utils/shared/validator.util.js';
 import { canManageAcknowledgement, validateAcknowledgementRecipients, acknowledgementUserScope, publicRecipientFields } from '../../utils/receipts/receipt.acknowledgement.util.js';
@@ -273,7 +274,8 @@ const resolveRecipients = async (req, items) => {
         return { error: 'New public recipients require name, designation and address' };
       }
       resolved.push({ ...fields, type: 'public', dispatchMode: r.dispatchMode,
-        deliveryModes: r.deliveryModes, dispatchNumber: r.dispatchNumber });
+        deliveryModes: r.deliveryModes, dispatchNumber: r.dispatchNumber,
+        emailSubject: r.emailSubject, emailMessage: r.emailMessage });
     } else resolved.push(r);
   }
   const keys = new Set();
@@ -301,14 +303,17 @@ export const sendAcknowledgement = async (req, res, next) => {
     // External eOffice delivery needs a connected remote instance.
     if (items.some((r) => r.type === 'external')) return fail(res, 501, 'External eOffice dispatch is not configured');
     for (const r of items) {
-      if (r.type === 'public' && (typeof r.dispatchNumber !== 'string' || !r.dispatchNumber.trim())) {
-        return fail(res, 400, 'Public dispatch requires a dispatchNumber confirming manual dispatch');
+      const modes = r.deliveryModes || [];
+      if (modes.includes('sms')) return fail(res, 501, 'Automated SMS delivery is not configured');
+      if (r.type === 'public') {
+        if (modes.some((mode) => !['postal', 'email'].includes(mode))) return fail(res, 400, 'Invalid public delivery mode');
+        if ((modes.includes('postal') || !modes.length) &&
+          (typeof r.dispatchNumber !== 'string' || !r.dispatchNumber.trim())) {
+          return fail(res, 400, 'Manual public dispatch requires a dispatchNumber');
+        }
       }
-      if (r.type === 'public' && r.deliveryModes?.some((mode) => mode !== 'postal')) {
-        return fail(res, 501, 'Automated public email/SMS delivery is not configured');
-      }
-      if (r.type === 'internal' && r.deliveryModes?.some((mode) => mode !== 'eoffice')) {
-        return fail(res, 400, 'Internal recipients use eoffice delivery');
+      if (r.type === 'internal' && modes.some((mode) => !['eoffice', 'email'].includes(mode))) {
+        return fail(res, 400, 'Internal recipients support eoffice and email delivery');
       }
     }
     const locked = await Ack.findOneAndUpdate(
@@ -321,6 +326,7 @@ export const sendAcknowledgement = async (req, res, next) => {
       acknowledgementId: ack._id, type: r.type, userId: r.type === 'internal' ? r.userId : null,
       name: r.name, email: r.email || '', mobile: r.mobile || '', dispatchMode: r.dispatchMode,
       deliveryModes: r.deliveryModes || [], dispatchNumber: r.dispatchNumber || '',
+      emailSubject: r.emailSubject || '', emailMessage: r.emailMessage || '',
     })));
     for (const r of recipients) {
       try {
@@ -329,6 +335,12 @@ export const sendAcknowledgement = async (req, res, next) => {
             title: 'Receipt Acknowledgement', message: ack.subject + '\n' + ack.content + '\n' + fileUrl(ack._id),
             classification: 'Workflow Directive', broadcast: 'specific_user',
             createdBy: userIdOf(req), targetUser: r.userId,
+          });
+        }
+        if (r.deliveryModes?.includes('email')) {
+          await sendMail({
+            to: r.email, subject: r.emailSubject || ack.subject, text: r.emailMessage || ack.content,
+            attachments: [{ filename: 'receipt-acknowledgement.pdf', path: ack.signature?.filePath || ack.attachment.filePath }],
           });
         }
         r.status = 'sent';

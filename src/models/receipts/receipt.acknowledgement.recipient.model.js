@@ -23,6 +23,8 @@ const schema = new mongoose.Schema({
   dispatchMode: { type: String, enum: ['self', 'cru', 'eoffice'], required: true },
   deliveryModes: [{ type: String, enum: ['postal', 'email', 'sms', 'eoffice'] }],
   dispatchNumber: { type: String, default: '' },
+  emailSubject: { type: String, maxlength: 300, default: '' },
+  emailMessage: { type: String, maxlength: 100000, default: '' },
   dispatchedAt: { type: Date, default: null },
   status: { type: String, enum: ['pending', 'processing', 'sent', 'failed'], default: 'pending' },
   error: { type: String, default: '' },
