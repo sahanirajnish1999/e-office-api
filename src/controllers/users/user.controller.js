@@ -894,13 +894,275 @@ export const listUsers = async (req, res, next) => {
   }
 };
 
+const getDashboardDepartmentsList = async (req, res) => {
+  const { page, pageSize, skip } = getPaginationParams(req.query, 10, 100);
+  const { role, ministryId, departmentId } = req.user || {};
+
+  const matchStage = { isActive: true };
+  if (role === "ministry_admin") {
+    if (!ministryId || !isValidObjectId(ministryId)) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage.ministryId = new mongoose.Types.ObjectId(ministryId);
+  } else if (role === "department_admin" || role === "employee") {
+    if (!departmentId || !isValidObjectId(departmentId)) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage._id = new mongoose.Types.ObjectId(departmentId);
+  }
+
+  const requestedMinistryId = String(req.query.ministryId || "").trim();
+  if (requestedMinistryId) {
+    if (!isValidObjectId(requestedMinistryId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid ministryId",
+      });
+    }
+    const requestedMinistryObjId = new mongoose.Types.ObjectId(
+      requestedMinistryId,
+    );
+    if (
+      matchStage.ministryId &&
+      !matchStage.ministryId.equals(requestedMinistryObjId)
+    ) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage.ministryId = requestedMinistryObjId;
+  }
+
+  const [result] = await Department.aggregate([
+    { $match: matchStage },
+    { $sort: { createdAt: -1, _id: 1 } },
+    {
+      $facet: {
+        metadata: [{ $count: "total" }],
+        data: [
+          { $skip: skip },
+          { $limit: pageSize },
+          {
+            $lookup: {
+              from: "users",
+              let: { deptId: "$_id" },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$departmentId", "$$deptId"] },
+                        { $eq: ["$role", "department_admin"] },
+                      ],
+                    },
+                  },
+                },
+                { $limit: 1 },
+                { $project: { _id: 0, name: 1 } },
+              ],
+              as: "adminInfo",
+            },
+          },
+          {
+            $lookup: {
+              from: "users",
+              let: { deptId: "$_id" },
+              pipeline: [
+                {
+                  $match: {
+                    $expr: {
+                      $and: [
+                        { $eq: ["$departmentId", "$$deptId"] },
+                        { $in: ["$role", ["employee", "department_admin"]] },
+                      ],
+                    },
+                  },
+                },
+                { $count: "count" },
+              ],
+              as: "employeeCountResult",
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              name: 1,
+              code: 1,
+              des: { $ifNull: ["$description", ""] },
+              adminName: {
+                $ifNull: [{ $arrayElemAt: ["$adminInfo.name", 0] }, ""],
+              },
+              employeesCount: {
+                $ifNull: [{ $arrayElemAt: ["$employeeCountResult.count", 0] }, 0],
+              },
+            },
+          },
+        ],
+      },
+    },
+  ]);
+
+  const total = result?.metadata?.[0]?.total || 0;
+  const data = result?.data || [];
+
+  return res
+    .status(200)
+    .json(formatPaginatedResponse({ total, page, pageSize, data }));
+};
+
+const getDashboardUsersList = async (req, res) => {
+  const { page, pageSize, skip } = getPaginationParams(req.query, 10, 100);
+  const { role, ministryId, departmentId } = req.user || {};
+
+  const matchStage = {};
+  if (role === "ministry_admin") {
+    if (!ministryId || !isValidObjectId(ministryId)) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage.ministryId = new mongoose.Types.ObjectId(ministryId);
+  } else if (role === "department_admin" || role === "employee") {
+    if (!departmentId || !isValidObjectId(departmentId)) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage.departmentId = new mongoose.Types.ObjectId(departmentId);
+  }
+
+  const requestedDepartmentId = String(req.query.departmentId || "").trim();
+  if (requestedDepartmentId) {
+    if (!isValidObjectId(requestedDepartmentId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid departmentId",
+      });
+    }
+    const requestedDeptObjId = new mongoose.Types.ObjectId(
+      requestedDepartmentId,
+    );
+    if (
+      matchStage.departmentId &&
+      !matchStage.departmentId.equals(requestedDeptObjId)
+    ) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage.departmentId = requestedDeptObjId;
+  }
+
+  const searchText = String(req.query.search || "").trim();
+  if (searchText) {
+    const escapedSearch = escapeRegex(searchText);
+    const searchRegex = new RegExp(escapedSearch, "i");
+    matchStage.$or = [{ name: searchRegex }, { designation: searchRegex }];
+  }
+
+  const [result] = await User.aggregate([
+    { $match: matchStage },
+    { $sort: { name: 1, _id: 1 } },
+    {
+      $facet: {
+        metadata: [{ $count: "total" }],
+        data: [
+          { $skip: skip },
+          { $limit: pageSize },
+          {
+            $project: {
+              _id: 1,
+              name: 1,
+              designation: { $ifNull: ["$designation", ""] },
+              status: { $ifNull: ["$currentStatus", "available"] },
+            },
+          },
+        ],
+      },
+    },
+  ]);
+
+  const total = result?.metadata?.[0]?.total || 0;
+  const data = result?.data || [];
+
+  return res
+    .status(200)
+    .json(formatPaginatedResponse({ total, page, pageSize, data }));
+};
+
+const getDashboardMinistriesList = async (req, res) => {
+  const { page, pageSize, skip } = getPaginationParams(req.query, 10, 100);
+  const { role, ministryId } = req.user || {};
+
+  const matchStage = {};
+  if (role !== "super_admin") {
+    if (!ministryId || !isValidObjectId(ministryId)) {
+      return res
+        .status(200)
+        .json(formatPaginatedResponse({ total: 0, page, pageSize, data: [] }));
+    }
+    matchStage._id = new mongoose.Types.ObjectId(ministryId);
+  }
+
+  const [result] = await Ministry.aggregate([
+    { $match: matchStage },
+    { $sort: { createdAt: -1, _id: 1 } },
+    {
+      $facet: {
+        metadata: [{ $count: "total" }],
+        data: [
+          { $skip: skip },
+          { $limit: pageSize },
+          {
+            $project: {
+              _id: 1,
+              name: 1,
+              code: 1,
+            },
+          },
+        ],
+      },
+    },
+  ]);
+
+  const total = result?.metadata?.[0]?.total || 0;
+  const data = result?.data || [];
+
+  return res
+    .status(200)
+    .json(formatPaginatedResponse({ total, page, pageSize, data }));
+};
+
 /**
  * Get dashboard overview summary counts for current user:
  * total file access count, pending files, total self notification count
+ * Supports optional ?getList=departments|users|ministry for paginated list views
  * GET /api/users/dashboard
  */
 export const getUserDashboardSummary = async (req, res, next) => {
   try {
+    const rawGetList = req.query.getList;
+    if (rawGetList !== undefined && String(rawGetList).trim() !== "") {
+      const listType = String(rawGetList).trim().toLowerCase();
+      if (listType === "departments") {
+        return await getDashboardDepartmentsList(req, res);
+      }
+      if (listType === "users") {
+        return await getDashboardUsersList(req, res);
+      }
+      if (listType === "ministry") {
+        return await getDashboardMinistriesList(req, res);
+      }
+      return res.status(400).json({
+        success: false,
+        message: "getList must be one of: departments, users, ministry",
+      });
+    }
+
     const userId = req.user.id || req.user._id;
     const userObjId = isValidObjectId(userId)
       ? new mongoose.Types.ObjectId(userId)

@@ -7,3 +7,4 @@ package-lock.json
 postman_collection.json
 tests
 *-private/receipt-acknowledgements/
+scripts
