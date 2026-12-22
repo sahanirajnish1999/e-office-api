@@ -27,7 +27,7 @@ router.post('/ministry-admins', authorizeRoles('super_admin'), createMinistryAdm
 router.post('/department-admins', authorizeRoles('super_admin', 'ministry_admin'), createDepartmentAdmin);
 
 // Super admin and Ministry Admin: update user's permissions
-router.post('/:userId/permissions', authorizeRoles('super_admin', 'ministry_admin'), superAdminUpdatePermissions);
+router.patch('/:userId/permissions', authorizeRoles('super_admin', 'ministry_admin'), superAdminUpdatePermissions);
 
 // Department admin: update own department employee's permissions
 router.post('/department/:userId/permissions', authorizeRoles('department_admin'), deptAdminUpdatePermissions);
