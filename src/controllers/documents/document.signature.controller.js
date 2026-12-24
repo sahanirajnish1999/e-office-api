@@ -1,5 +1,7 @@
 import { DocumentSignature } from '../../models/documents/document.signature.model.js';
+import { DocumentSignatureHistory } from '../../models/documents/document.signature.history.model.js';
 import { Document } from '../../models/documents/document.model.js';
+import { DocumentForward } from '../../models/documents/document.forward.model.js';
 import { Department } from '../../models/organization/department.model.js';
 import { Ministry } from '../../models/organization/ministry.model.js';
 import { recordDocumentLog } from '../../utils/documents/document.logger.js';
@@ -150,9 +152,40 @@ export const verifySignatureOtp = async (req, res, next) => {
     }
 
     if (signature.otpExpiresAt && signature.otpExpiresAt < new Date()) {
+      const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      const newOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes expiry
+
+      signature.otp = newOtp;
+      signature.otpExpiresAt = newOtpExpiresAt;
+      await signature.save();
+
+      const document = await Document.findById(signature.documentId)
+        .select('title fileNumber')
+        .lean();
+
+      await sendSignatureOtpEmail(req.user.email, newOtp, document?.title || 'Document').catch(
+        (err) => {
+          console.warn('Failed to resend expired signature OTP email:', err.message);
+        }
+      );
+
+      await recordDocumentLog({
+        fileId: signature.documentId,
+        fileNumber: document?.fileNumber || '',
+        user: req.user,
+        action: 'Signature OTP Resent',
+        details: `Previous OTP expired. A new OTP was automatically sent to ${req.user.email}.`,
+        req,
+      });
+
       return res.status(400).json({
         success: false,
-        message: 'OTP has expired. Please request a new signature verification code',
+        message: 'OTP has expired. A new 6-digit OTP has been sent to your registered email address.',
+        data: {
+          signatureId: signature._id,
+          otpResent: true,
+          expiresInMinutes: 10,
+        },
       });
     }
 
@@ -188,9 +221,11 @@ export const verifySignatureOtp = async (req, res, next) => {
       signedAt,
     });
 
-    // Mark verified, attach generated PNG stamp, and set signedAt timestamp
+    // Mark verified and auto-approve, attach generated PNG stamp, and set timestamps
     signature.isVerified = true;
+    signature.status = 'approve';
     signature.signedAt = signedAt;
+    signature.approvedAt = signedAt;
     signature.signatureImageUrl = signatureImageUrl;
     signature.otp = undefined;
     signature.otpExpiresAt = undefined;
@@ -200,13 +235,13 @@ export const verifySignatureOtp = async (req, res, next) => {
       fileId: signature.documentId,
       user: req.user,
       action: 'Signature OTP Verified',
-      details: `Digital signature verified via OTP by ${req.user.name || req.user.email}. Awaiting administrative approval.`,
+      details: `Digital signature verified via OTP and approved automatically for ${req.user.name || req.user.email}.`,
       req,
     });
 
     res.status(200).json({
       success: true,
-      message: 'Digital signature verified successfully via OTP. Awaiting admin review and approval.',
+      message: 'Digital signature verified and approved successfully via OTP.',
       data: signature,
     });
   } catch (error) {
@@ -315,9 +350,336 @@ export const getDocumentSignatures = async (req, res, next) => {
   }
 };
 
+/**
+ * 5. Record Signature History (POST /api/documents/:id/signatures/history)
+ * Stores a separate history entry with pageNumber, optional position, and notes.
+ * Prevents duplicate entries for the same documentId + signatureId + pageNumber.
+ */
+export const addSignatureHistory = async (req, res, next) => {
+  try {
+    const documentId = req.params.id;
+    const { signatureId, pageNumber, position, notes } = req.body;
+
+    if (!documentId || !isValidObjectId(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format',
+      });
+    }
+
+    if (!signatureId || !isValidObjectId(signatureId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid signatureId is required',
+      });
+    }
+
+    const parsedPage = Number(pageNumber);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'pageNumber must be a positive integer (1 or greater)',
+      });
+    }
+
+    const normalizedPosition = { x: null, y: null, width: null, height: null };
+    if (position && typeof position === 'object') {
+      for (const key of ['x', 'y', 'width', 'height']) {
+        if (position[key] !== undefined && position[key] !== null) {
+          const val = Number(position[key]);
+          if (!Number.isFinite(val)) {
+            return res.status(400).json({
+              success: false,
+              message: `position.${key} must be a valid number`,
+            });
+          }
+          normalizedPosition[key] = val;
+        }
+      }
+    }
+
+    const signature = await DocumentSignature.findOne({
+      _id: signatureId,
+      documentId,
+    })
+      .select('_id userId isVerified')
+      .lean();
+
+    if (!signature) {
+      return res.status(404).json({
+        success: false,
+        message: 'Signature record not found for this document',
+      });
+    }
+
+    if (signature.userId.toString() !== req.user.id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only add history for your own digital signature',
+      });
+    }
+
+    if (!signature.isVerified) {
+      return res.status(400).json({
+        success: false,
+        message: 'Signature must be verified via OTP before adding it to a page',
+      });
+    }
+
+    const existingEntry = await DocumentSignatureHistory.findOne({
+      documentId,
+      signatureId,
+      pageNumber: parsedPage,
+    })
+      .select('_id')
+      .lean();
+
+    if (existingEntry) {
+      return res.status(409).json({
+        success: false,
+        message: `Signature is already placed on page ${parsedPage} for this document`,
+      });
+    }
+
+    const entry = await DocumentSignatureHistory.create({
+      documentId,
+      signatureId,
+      userId: req.user.id,
+      pageNumber: parsedPage,
+      position: normalizedPosition,
+      notes: typeof notes === 'string' ? notes.trim() : '',
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Signature history recorded successfully',
+      data: entry,
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'Signature is already placed on this page for this document',
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * 6. List Signature History for a Document (GET /api/documents/:id/signatures/history)
+ * Optional query param: ?signatureId=<ObjectId>
+ */
+export const getSignatureHistory = async (req, res, next) => {
+  try {
+    const documentId = req.params.id;
+    const { signatureId } = req.query;
+
+    if (!documentId || !isValidObjectId(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format',
+      });
+    }
+
+    const filter = { documentId };
+    if (signatureId) {
+      if (!isValidObjectId(signatureId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid signatureId filter format',
+        });
+      }
+      filter.signatureId = signatureId;
+    }
+
+    const history = await DocumentSignatureHistory.find(filter)
+      .populate('signatureId', 'status isVerified signedAt signatureImageUrl')
+      .populate('userId', 'name email designation employeeId')
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({
+      success: true,
+      data: history,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * 7. Update Signature History (PATCH /api/documents/:id/signatures/history)
+ * Updates only position and/or notes for the entry matching signatureId and pageNumber.
+ */
+export const updateSignatureHistory = async (req, res, next) => {
+  try {
+    const documentId = req.params.id;
+    const { signatureId, pageNumber, position, notes } = req.body;
+
+    if (!documentId || !isValidObjectId(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format',
+      });
+    }
+
+    if (!signatureId || !isValidObjectId(signatureId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid signatureId is required',
+      });
+    }
+
+    const parsedPage = Number(pageNumber);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'pageNumber must be a positive integer (1 or greater)',
+      });
+    }
+
+    const updateFields = {};
+    if (position !== undefined) {
+      if (!position || typeof position !== 'object') {
+        return res.status(400).json({
+          success: false,
+          message: 'position must be an object with numeric x, y, width, height fields',
+        });
+      }
+      for (const key of ['x', 'y', 'width', 'height']) {
+        if (position[key] !== undefined && position[key] !== null) {
+          const val = Number(position[key]);
+          if (!Number.isFinite(val)) {
+            return res.status(400).json({
+              success: false,
+              message: `position.${key} must be a valid number`,
+            });
+          }
+          updateFields[`position.${key}`] = val;
+        }
+      }
+    }
+
+    if (notes !== undefined) {
+      updateFields.notes = typeof notes === 'string' ? notes.trim() : '';
+    }
+
+    if (Object.keys(updateFields).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide position and/or notes to update',
+      });
+    }
+
+    const filter = { documentId, signatureId, pageNumber: parsedPage };
+    const isAdmin = ['super_admin', 'department_admin'].includes(req.user.role);
+    if (!isAdmin) {
+      filter.userId = req.user.id;
+    }
+
+    const updated = await DocumentSignatureHistory.findOneAndUpdate(
+      filter,
+      { $set: updateFields },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      return res.status(404).json({
+        success: false,
+        message: 'Signature history entry not found for the given signatureId and pageNumber',
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Signature history updated successfully',
+      data: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * 8. Delete Signature History Entry (DELETE /api/documents/:id/signatures/history)
+ * Deletes a history entry matching signatureId and pageNumber (from body or query).
+ */
+export const deleteSignatureHistory = async (req, res, next) => {
+  try {
+    const documentId = req.params.id;
+    const signatureId = req.body?.signatureId ?? req.query?.signatureId;
+    const pageNumber = req.body?.pageNumber ?? req.query?.pageNumber;
+
+    if (!documentId || !isValidObjectId(documentId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID format',
+      });
+    }
+
+    if (!signatureId || !isValidObjectId(signatureId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid signatureId is required',
+      });
+    }
+
+    const parsedPage = Number(pageNumber);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'pageNumber must be a positive integer (1 or greater)',
+      });
+    }
+
+    const filter = { documentId, signatureId, pageNumber: parsedPage };
+    const existing = await DocumentSignatureHistory.findOne(filter);
+    if (!existing) {
+      return res.status(404).json({
+        success: false,
+        message: 'Signature history entry not found for the given signatureId and pageNumber',
+      });
+    }
+
+    if (existing.userId.toString() !== req.user.id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only delete your own signature history entry',
+      });
+    }
+
+    const forwardedAfterPlacement = await DocumentForward.exists({
+      documentId,
+      status: { $in: ['sent', 'resend', 'receive'] },
+      forwardedAt: { $gte: existing.createdAt },
+    });
+
+    if (forwardedAfterPlacement) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot delete a signature history entry after the document has been forwarded',
+      });
+    }
+
+    await DocumentSignatureHistory.deleteOne({ _id: existing._id });
+
+    res.status(200).json({
+      success: true,
+      message: 'Signature history entry deleted successfully',
+      data: existing,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export default {
   requestSignature,
   verifySignatureOtp,
   reviewSignature,
   getDocumentSignatures,
+  addSignatureHistory,
+  getSignatureHistory,
+  updateSignatureHistory,
+  deleteSignatureHistory,
 };

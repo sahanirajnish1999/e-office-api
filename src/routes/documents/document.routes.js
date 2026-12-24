@@ -23,7 +23,6 @@ import {
   getPendingReceiptForwards,
   updateForwardedPermissions,
   addSticky,
-  withdrawFile,
   employeeSelfDelete,
   departmentDelete,
   permanentDelete,
@@ -305,9 +304,8 @@ router.patch(
   reviewReplica
 );
 
-// 7. Deletions, Retention & Withdrawals
+// 7. Deletions & Retention
 router.patch('/:id/review', checkDocumentAccess('canView'), reviewDocument);
-router.patch('/:id/withdraw', checkPermission('canWithdrawFile'), checkDocumentAccess('canView'), withdrawFile);
 router.patch('/:id/archive', archiveDocument);
 router.delete('/:id/my-access', checkPermission('canDeletePartial'), checkDocumentAccess('canView'), employeeSelfDelete);
 router.delete(

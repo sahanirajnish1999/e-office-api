@@ -202,7 +202,7 @@ ORG_LOGO_URL=
 | `POST` / `PATCH` / `GET` | `/api/documents/:id/signatures*` | Permitted / Admin (`review`) | Digital signature OTP request, OTP verify, and admin review |
 | `POST` / `GET` / `PATCH` / `DELETE` | `/api/documents/:id/files*` | `canUploadDocuments` / `canView` / Admin | Multi-file attachments upload, inspect, review, delete |
 | `POST` / `GET` / `PATCH` | `/api/documents/:id/replicas*` & `/api/documents/replicas/:replicaId/review` | `canCreateReplica` / Admin | Suggest document revisions & review replicas |
-| `PATCH` / `DELETE` | `/api/documents/:id/withdraw`, `/archive` (`/preserve`), `/my-access`, `/department`, `/permanent` | Role & Permission scoped | Withdraw, preserve, partial self/dept delete, or Super Admin permanent purge |
+| `PATCH` / `DELETE` | `/api/documents/:id/archive` (`/preserve`), `/my-access`, `/department`, `/permanent` | Role & Permission scoped | Preserve, partial self/dept delete, or Super Admin permanent purge |
 | `GET` | `/api/documents/:id/logs` | `canViewMyFiles` + `canView` | Per-document auto-recorded audit history |
 
 ### Supporting Modules
