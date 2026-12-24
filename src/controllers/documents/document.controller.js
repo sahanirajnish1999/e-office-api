@@ -1998,6 +1998,46 @@ export const revokeDocumentPermission = async (req, res, next) => {
  * 8. Forward Document to Another Department / Officer
  * Supports multi-stage forward: draft | sent
  */
+const hasLatestForwardCustody = async (document, user) => {
+  const userId = user?.id || user?._id;
+  const userIdStr = userId ? userId.toString() : null;
+  if (!userIdStr) return false;
+
+  const userDeptStr = user?.departmentId ? user.departmentId.toString() : null;
+
+  const latestForward = await DocumentForward.findOne({
+    documentId: document._id,
+    status: { $in: ['sent', 'resend', 'receive'] },
+    isDeletedForDept: false,
+  })
+    .sort({ sentAt: -1, forwardedAt: -1, _id: -1 })
+    .select('targetUserId targetDepartmentId receivedBy status')
+    .lean();
+
+  if (!latestForward) {
+    const holderIdStr = document.currentHolderId ? document.currentHolderId.toString() : null;
+    const creatorIdStr = document.createdBy ? document.createdBy.toString() : null;
+    return holderIdStr ? holderIdStr === userIdStr : creatorIdStr === userIdStr;
+  }
+
+  if (latestForward.targetUserId && latestForward.targetUserId.toString() === userIdStr) {
+    return true;
+  }
+  if (latestForward.receivedBy && latestForward.receivedBy.toString() === userIdStr) {
+    return true;
+  }
+  if (
+    !latestForward.targetUserId &&
+    latestForward.targetDepartmentId &&
+    userDeptStr &&
+    latestForward.targetDepartmentId.toString() === userDeptStr
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
 export const forwardDocument = async (req, res, next) => {
   try {
     const {
@@ -2015,6 +2055,14 @@ export const forwardDocument = async (req, res, next) => {
       status: requestedStatus,
     } = req.body;
     const document = req.document;
+
+    const canForward = await hasLatestForwardCustody(document, req.user);
+    if (!canForward) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You can only forward a document that is currently held by you or forwarded to you',
+      });
+    }
 
     if (!targetDepartmentId && !targetUserId) {
       return res.status(400).json({
