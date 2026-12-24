@@ -5,7 +5,6 @@ import {
   reviewSignature,
   getDocumentSignatures,
   addSignatureHistory,
-  getSignatureHistory,
   updateSignatureHistory,
   deleteSignatureHistory,
 } from '../../controllers/documents/document.signature.controller.js';
@@ -21,9 +20,8 @@ router.use(authenticateToken);
 // 1. Request digital signature (records IP/device, generates & emails 6-digit OTP)
 router.post('/request', checkDocumentAccess('canView'), requestSignature);
 
-// Signature history (separate model, does not affect existing signature APIs)
+// Signature history (separate model, read merged into GET /signatures)
 router.post('/history', checkDocumentAccess('canView'), addSignatureHistory);
-router.get('/history', checkDocumentAccess('canView'), getSignatureHistory);
 router.patch('/history', checkDocumentAccess('canView'), updateSignatureHistory);
 router.delete('/history', checkDocumentAccess('canView'), deleteSignatureHistory);
 

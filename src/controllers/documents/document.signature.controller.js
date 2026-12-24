@@ -8,6 +8,7 @@ import { recordDocumentLog } from '../../utils/documents/document.logger.js';
 import { sendSignatureOtpEmail } from '../../utils/shared/mail.util.js';
 import { generateSignatureStampPng } from '../../utils/documents/signature.image.util.js';
 import { isValidObjectId } from '../../utils/shared/validator.util.js';
+import { getPaginationParams, formatPaginatedResponse } from '../../utils/shared/pagination.util.js';
 
 /**
  * 1. Request Digital Signature (POST /api/documents/:id/signatures/request)
@@ -325,10 +326,18 @@ export const reviewSignature = async (req, res, next) => {
 
 /**
  * 4. List All Signatures for a Document (GET /api/documents/:id/signatures)
+ * Optional query params:
+ *   - ?signatureId=<ObjectId>
+ *   - ?userId=<ObjectId>
+ *   - ?signedPage=<positive integer>
+ *   - ?history=true  (returns flat DocumentSignatureHistory entries in `data`)
+ *   - ?page=1&pageSize=10  (also supports limit)
  */
 export const getDocumentSignatures = async (req, res, next) => {
   try {
     const documentId = req.params.id;
+    const { signatureId, userId, signedPage, history } = req.query;
+
     if (!documentId || !isValidObjectId(documentId)) {
       return res.status(400).json({
         success: false,
@@ -336,15 +345,101 @@ export const getDocumentSignatures = async (req, res, next) => {
       });
     }
 
-    const signatures = await DocumentSignature.find({ documentId })
-      .populate('userId', 'name email designation employeeId departmentId')
-      .populate('approvedBy', 'name email designation')
-      .sort({ createdAt: -1 });
+    if (signatureId && !isValidObjectId(signatureId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid signatureId filter format',
+      });
+    }
 
-    res.status(200).json({
-      success: true,
-      data: signatures,
-    });
+    if (userId && !isValidObjectId(userId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid userId filter format',
+      });
+    }
+
+    let parsedPageNumber = null;
+    if (signedPage !== undefined && String(signedPage).trim() !== '') {
+      parsedPageNumber = Number(signedPage);
+      if (!Number.isInteger(parsedPageNumber) || parsedPageNumber < 1) {
+        return res.status(400).json({
+          success: false,
+          message: 'signedPage must be a positive integer (1 or greater)',
+        });
+      }
+    }
+
+    const { page, pageSize, skip } = getPaginationParams(req.query);
+    const shouldReturnHistory = String(history || '').toLowerCase() === 'true';
+
+    if (shouldReturnHistory) {
+      const historyFilter = { documentId };
+      if (signatureId) historyFilter.signatureId = signatureId;
+      if (userId) historyFilter.userId = userId;
+      if (parsedPageNumber !== null) historyFilter.pageNumber = parsedPageNumber;
+
+      const [entries, total] = await Promise.all([
+        DocumentSignatureHistory.find(historyFilter)
+          .select('position signatureId userId pageNumber notes createdAt')
+          .populate('signatureId', 'signatureImageUrl')
+          .populate('userId', 'name email employeeId designation')
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(pageSize),
+        DocumentSignatureHistory.countDocuments(historyFilter),
+      ]);
+
+      const formattedEntries = entries.map((entry) => {
+        const obj = entry.toJSON();
+        return {
+          position: obj.position,
+          signatureId: obj.signatureId,
+          userId: obj.userId,
+          pageNumber: obj.pageNumber,
+          notes: obj.notes,
+          signedAt: obj.createdAt,
+          id: obj.id,
+        };
+      });
+
+      return res.status(200).json(
+        formatPaginatedResponse({ total, page, pageSize, data: formattedEntries })
+      );
+    }
+
+    const signatureFilter = { documentId };
+    if (signatureId) signatureFilter._id = signatureId;
+    if (userId) signatureFilter.userId = userId;
+
+    if (parsedPageNumber !== null) {
+      const matchedSigIds = await DocumentSignatureHistory.distinct('signatureId', {
+        documentId,
+        pageNumber: parsedPageNumber,
+      });
+
+      if (signatureFilter._id) {
+        const requestedId = signatureFilter._id.toString();
+        const isMatched = matchedSigIds.some((id) => id.toString() === requestedId);
+        signatureFilter._id = isMatched ? signatureFilter._id : { $in: [] };
+      } else {
+        signatureFilter._id = { $in: matchedSigIds };
+      }
+    }
+
+    const [signatures, total] = await Promise.all([
+      DocumentSignature.find(signatureFilter)
+        .select('userId signedAt isVerified status signatureImageUrl createdAt')
+        .populate('userId', 'name email designation employeeId departmentId')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(pageSize),
+      DocumentSignature.countDocuments(signatureFilter),
+    ]);
+
+    return res.status(200).json(
+      formatPaginatedResponse({ total, page, pageSize, data: signatures })
+    );
   } catch (error) {
     next(error);
   }
@@ -462,47 +557,6 @@ export const addSignatureHistory = async (req, res, next) => {
         message: 'Signature is already placed on this page for this document',
       });
     }
-    next(error);
-  }
-};
-
-/**
- * 6. List Signature History for a Document (GET /api/documents/:id/signatures/history)
- * Optional query param: ?signatureId=<ObjectId>
- */
-export const getSignatureHistory = async (req, res, next) => {
-  try {
-    const documentId = req.params.id;
-    const { signatureId } = req.query;
-
-    if (!documentId || !isValidObjectId(documentId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid document ID format',
-      });
-    }
-
-    const filter = { documentId };
-    if (signatureId) {
-      if (!isValidObjectId(signatureId)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Invalid signatureId filter format',
-        });
-      }
-      filter.signatureId = signatureId;
-    }
-
-    const history = await DocumentSignatureHistory.find(filter)
-      .populate('signatureId', 'status isVerified signedAt signatureImageUrl')
-      .populate('userId', 'name email designation employeeId')
-      .sort({ createdAt: -1 });
-
-    res.status(200).json({
-      success: true,
-      data: history,
-    });
-  } catch (error) {
     next(error);
   }
 };
@@ -679,7 +733,6 @@ export default {
   reviewSignature,
   getDocumentSignatures,
   addSignatureHistory,
-  getSignatureHistory,
   updateSignatureHistory,
   deleteSignatureHistory,
 };
