@@ -36,10 +36,21 @@ export const requestSignature = async (req, res, next) => {
       documentId: document._id,
       userId: req.user.id,
     })
-      .select('_id')
+      .select('_id isVerified')
       .lean();
 
     if (existingSignature) {
+      if (!existingSignature.isVerified) {
+        return res.status(409).json({
+          success: false,
+          message: 'OTP has already been sent for this document. Please verify it using verify-otp.',
+          data: {
+            signatureId: existingSignature._id,
+            isVerified: false,
+          },
+        });
+      }
+
       return res.status(409).json({
         success: false,
         message: 'You have already signed this document',
