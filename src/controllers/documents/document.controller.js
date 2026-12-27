@@ -10,6 +10,7 @@ import { DocumentLog } from '../../models/documents/document.log.model.js';
 import { DocumentPermission } from '../../models/documents/document.permission.model.js';
 import { DocumentForward } from '../../models/documents/document.forward.model.js';
 import { DocumentSticky } from '../../models/documents/document.sticky.model.js';
+import { DocumentNote } from '../../models/documents/document.note.model.js';
 import { DocumentRemark } from '../../models/documents/document.remark.model.js';
 import { DocumentFile } from '../../models/documents/document.file.model.js';
 import { DocumentContact } from '../../models/documents/document.contact.model.js';
@@ -44,13 +45,23 @@ const toNotificationPriority = (p) =>
   ['routine', 'urgent', 'immediate'].includes(p) ? p : 'immediate';
 
 const lockSentDocumentStickies = async (documentId) => {
-  if (isUnmockedOffline(DocumentSticky, 'updateMany')) return;
-  await DocumentSticky.updateMany(
-    { documentId, color: 'green', isLocked: { $ne: true } },
-    { $set: { isLocked: true, lockedAt: new Date() } }
-  ).catch((err) => {
-    console.warn('Warning locking green stickies on forward:', err.message);
-  });
+  const lockedAt = new Date();
+  if (!isUnmockedOffline(DocumentSticky, 'updateMany')) {
+    await DocumentSticky.updateMany(
+      { documentId, color: 'green', isLocked: { $ne: true } },
+      { $set: { isLocked: true, lockedAt } }
+    ).catch((err) => {
+      console.warn('Warning locking green stickies on forward:', err.message);
+    });
+  }
+  if (!isUnmockedOffline(DocumentNote, 'updateMany')) {
+    await DocumentNote.updateMany(
+      { documentId, isLocked: { $ne: true } },
+      { $set: { isLocked: true, lockedAt } }
+    ).catch((err) => {
+      console.warn('Warning locking document notes on forward:', err.message);
+    });
+  }
 };
 
 const resolveForwardRecipient = async ({ targetUser = null, targetUserId = null, targetDepartmentId = null }) => {

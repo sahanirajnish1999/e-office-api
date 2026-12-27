@@ -57,6 +57,14 @@ import {
   deleteSticky,
 } from '../../controllers/documents/document.sticky.controller.js';
 import {
+  createDocumentNote,
+  getDocumentNotes,
+  signDocumentNote,
+  getNoteSignatureImage,
+  updateDocumentNoteRequestedSigners,
+  deleteDocumentNote,
+} from '../../controllers/documents/document.note.controller.js';
+import {
   createRemark,
   getRemarksByDocument,
   updateRemark,
@@ -255,6 +263,14 @@ router.delete('/:id/receipts/:attachmentId', checkDocumentAccess('canView'), det
 
 // 5.5 Digital Signatures (OTP email verification & Admin review)
 router.use('/:id/signatures', documentSignatureRoutes);
+
+// 5.5.1 Document Notes & Note Signatures
+router.post('/:id/notes', checkDocumentAccess('canView'), createDocumentNote);
+router.get('/:id/notes', checkDocumentAccess('canView'), getDocumentNotes);
+router.patch('/:id/notes/:noteId/requested-signers', checkDocumentAccess('canView'), updateDocumentNoteRequestedSigners);
+router.post('/:id/notes/:noteId/sign', checkDocumentAccess('canView'), signDocumentNote);
+router.get('/:id/notes/:noteId/signatures/:sigId/image', checkDocumentAccess('canView'), getNoteSignatureImage);
+router.delete('/:id/notes/:noteId', checkDocumentAccess('canView'), deleteDocumentNote);
 
 // 5.6 Attached Document Files
 router.post(
