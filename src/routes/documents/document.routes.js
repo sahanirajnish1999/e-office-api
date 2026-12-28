@@ -65,6 +65,12 @@ import {
   deleteDocumentNote,
 } from '../../controllers/documents/document.note.controller.js';
 import {
+  createDocumentForm,
+  getDocumentForms,
+  updateDocumentForm,
+  deleteDocumentForm,
+} from '../../controllers/documents/document.form.controller.js';
+import {
   createRemark,
   getRemarksByDocument,
   updateRemark,
@@ -271,6 +277,12 @@ router.patch('/:id/notes/:noteId/requested-signers', checkDocumentAccess('canVie
 router.post('/:id/notes/:noteId/sign', checkDocumentAccess('canView'), signDocumentNote);
 router.get('/:id/notes/:noteId/signatures/:sigId/image', checkDocumentAccess('canView'), getNoteSignatureImage);
 router.delete('/:id/notes/:noteId', checkDocumentAccess('canView'), deleteDocumentNote);
+
+// 5.5.2 Document Forms (Attached to Document by pageNumber, with one-way lock)
+router.post('/:id/forms', checkDocumentAccess('canView'), createDocumentForm);
+router.get('/:id/forms', checkDocumentAccess('canView'), getDocumentForms);
+router.patch('/:id/forms/:formId', checkDocumentAccess('canView'), updateDocumentForm);
+router.delete('/:id/forms/:formId', checkDocumentAccess('canView'), deleteDocumentForm);
 
 // 5.6 Attached Document Files
 router.post(
