@@ -273,12 +273,62 @@ export const getDocumentNotes = async (req, res, next) => {
               },
             },
             {
+              $lookup: {
+                from: 'users',
+                localField: 'requestedSigners.addedBy',
+                foreignField: '_id',
+                pipeline: [
+                  {
+                    $project: {
+                      _id: 1,
+                      name: 1,
+                      employeeId: 1,
+                    },
+                  },
+                ],
+                as: 'addedByUsers',
+              },
+            },
+            {
               $project: {
                 _id: 1,
                 title: 1,
                 description: 1,
                 notePage: 1,
-                requestedSigners: 1,
+                requestedSigners: {
+                  $map: {
+                    input: {
+                      $filter: {
+                        input: { $ifNull: ['$requestedSigners', []] },
+                        as: 's',
+                        cond: { $ne: [{ $type: '$$s.userId' }, 'missing'] },
+                      },
+                    },
+                    as: 'signer',
+                    in: {
+                      $let: {
+                        vars: {
+                          addedByUser: {
+                            $first: {
+                              $filter: {
+                                input: '$addedByUsers',
+                                as: 'u',
+                                cond: { $eq: ['$$u._id', '$$signer.addedBy'] },
+                              },
+                            },
+                          },
+                        },
+                        in: {
+                          userId: '$$signer.userId',
+                          remarks: '$$signer.remarks',
+                          addedBy: '$$signer.addedBy',
+                          addedByUserName: { $ifNull: ['$$addedByUser.name', ''] },
+                          addedByEmployeeId: { $ifNull: ['$$addedByUser.employeeId', ''] },
+                        },
+                      },
+                    },
+                  },
+                },
                 documentId: 1,
                 createdBy: 1,
                 isLocked: 1,

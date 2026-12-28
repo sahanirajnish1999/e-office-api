@@ -911,6 +911,19 @@ export const searchAndListDocuments = async (req, res, next) => {
         ]
       : [];
 
+    const departmentLookupStages = [
+      {
+        $lookup: {
+          from: 'departments',
+          localField: 'departmentId',
+          foreignField: '_id',
+          as: 'department',
+          pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+        },
+      },
+      { $unwind: { path: '$department', preserveNullAndEmptyArrays: true } },
+    ];
+
     const userDeptId = req.user?.departmentId;
     const userDeptObjId = isValidObjectId(userDeptId) ? new mongoose.Types.ObjectId(userDeptId) : userDeptId;
 
@@ -980,6 +993,7 @@ export const searchAndListDocuments = async (req, res, next) => {
                   subject: 1,
                   mainCategory: 1,
                   subCategory: 1,
+                  departmentId: 1,
                   createdAt: 1,
                   createdBy: 1,
                 },
@@ -1016,6 +1030,16 @@ export const searchAndListDocuments = async (req, res, next) => {
                 },
               },
               { $unwind: { path: '$_targetDept', preserveNullAndEmptyArrays: true } },
+              {
+                $lookup: {
+                  from: 'departments',
+                  localField: '_doc.departmentId',
+                  foreignField: '_id',
+                  pipeline: [{ $project: { _id: 1, name: 1, code: 1 } }],
+                  as: '_docDepartment',
+                },
+              },
+              { $unwind: { path: '$_docDepartment', preserveNullAndEmptyArrays: true } },
               ...(isAdminRole
                 ? [
                     {
@@ -1052,6 +1076,7 @@ export const searchAndListDocuments = async (req, res, next) => {
                   subject: '$_doc.subject',
                   mainCategory: '$_doc.mainCategory',
                   subCategory: '$_doc.subCategory',
+                  department: '$_docDepartment',
                   createdAt: '$_doc.createdAt',
                   ...(isAdminRole ? { createdBy: '$_docCreatedBy' } : {}),
                   sendTo: {
@@ -1091,6 +1116,7 @@ export const searchAndListDocuments = async (req, res, next) => {
         { $sort: sortOptions },
         { $skip: skip },
         { $limit: pageSize },
+        ...departmentLookupStages,
         ...createdByLookupStages,
         ...reviewUserLookupStages,
         {
@@ -1101,6 +1127,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             subject: 1,
             mainCategory: 1,
             subCategory: 1,
+            department: 1,
             createdAt: 1,
             ...(isAdminRole ? { createdBy: 1 } : {}),
             ...reviewDecisionProjection,
@@ -1126,6 +1153,7 @@ export const searchAndListDocuments = async (req, res, next) => {
           },
         },
         { $unwind: { path: '$_lastForward', preserveNullAndEmptyArrays: true } },
+        ...departmentLookupStages,
         {
           $lookup: {
             from: 'users',
@@ -1143,6 +1171,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             compNo: 1,
             fileNumber: 1,
             subject: 1,
+            department: 1,
             lastMovement: { $ifNull: ['$_lastForward.updatedAt', '$updatedAt'] },
             createdBy: 1,
             createdAt: 1,
@@ -1210,6 +1239,7 @@ export const searchAndListDocuments = async (req, res, next) => {
           },
         },
         { $unwind: { path: '$_latestFwd', preserveNullAndEmptyArrays: true } },
+        ...departmentLookupStages,
         ...createdByLookupStages,
         ...reviewUserLookupStages,
         {
@@ -1220,6 +1250,7 @@ export const searchAndListDocuments = async (req, res, next) => {
             subject: 1,
             mainCategory: 1,
             subCategory: 1,
+            department: 1,
             createdAt: 1,
             ...(isAdminRole ? { createdBy: 1 } : {}),
             sendTo: {
