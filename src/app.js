@@ -93,7 +93,7 @@ app.use(
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'healthy',
-    message: 'Ankit kashyap',
+    message: 'Server is running and healthy.',
     timestamp: new Date().toISOString(),
   });
 });
