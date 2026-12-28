@@ -279,10 +279,43 @@ export const getDocumentNotes = async (req, res, next) => {
                 foreignField: '_id',
                 pipeline: [
                   {
+                    $lookup: {
+                      from: 'departments',
+                      localField: 'departmentId',
+                      foreignField: '_id',
+                      pipeline: [{ $project: { _id: 1, name: 1 } }],
+                      as: 'department',
+                    },
+                  },
+                  {
+                    $unwind: {
+                      path: '$department',
+                      preserveNullAndEmptyArrays: true,
+                    },
+                  },
+                  {
+                    $lookup: {
+                      from: 'ministries',
+                      localField: 'ministryId',
+                      foreignField: '_id',
+                      pipeline: [{ $project: { _id: 1, name: 1 } }],
+                      as: 'ministry',
+                    },
+                  },
+                  {
+                    $unwind: {
+                      path: '$ministry',
+                      preserveNullAndEmptyArrays: true,
+                    },
+                  },
+                  {
                     $project: {
                       _id: 1,
                       name: 1,
                       employeeId: 1,
+                      departmentName: {
+                        $ifNull: ['$department.name', { $ifNull: ['$ministry.name', ''] }],
+                      },
                     },
                   },
                 ],
@@ -324,6 +357,7 @@ export const getDocumentNotes = async (req, res, next) => {
                           addedBy: '$$signer.addedBy',
                           addedByUserName: { $ifNull: ['$$addedByUser.name', ''] },
                           addedByEmployeeId: { $ifNull: ['$$addedByUser.employeeId', ''] },
+                          addedByUserDepartment: { $ifNull: ['$$addedByUser.departmentName', ''] },
                         },
                       },
                     },
