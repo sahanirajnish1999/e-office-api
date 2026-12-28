@@ -82,7 +82,11 @@ app.use('/uploads/kms', (_req, res) => {
 app.use(
   '/uploads',
   authenticateToken,
-  express.static(path.resolve(process.cwd(), appConfig.uploadDir || 'uploads'))
+  express.static(path.resolve(process.cwd(), appConfig.uploadDir || 'uploads'), {
+    setHeaders: (res) => {
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  })
 );
 
 // Root health check endpoint
