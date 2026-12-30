@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { appConfig } from '../../config/app.config.js';
 import { DocumentSignature } from '../../models/documents/document.signature.model.js';
 import { DocumentSignatureHistory } from '../../models/documents/document.signature.history.model.js';
 import { Document } from '../../models/documents/document.model.js';
@@ -9,6 +12,12 @@ import { sendSignatureOtpEmail } from '../../utils/shared/mail.util.js';
 import { generateSignatureStampPng } from '../../utils/documents/signature.image.util.js';
 import { isValidObjectId } from '../../utils/shared/validator.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../../utils/shared/pagination.util.js';
+
+const toApiSignatureImageUrl = (documentId, signatureId, storedUrl) => {
+  if (!storedUrl) return storedUrl;
+  if (storedUrl.startsWith('/api/')) return storedUrl;
+  return `/api/documents/${documentId}/signatures/${signatureId}/image`;
+};
 
 /**
  * 1. Request Digital Signature (POST /api/documents/:id/signatures/request)
@@ -251,10 +260,17 @@ export const verifySignatureOtp = async (req, res, next) => {
       req,
     });
 
+    const responseData = signature.toJSON();
+    responseData.signatureImageUrl = toApiSignatureImageUrl(
+      signature.documentId,
+      signature._id,
+      signature.signatureImageUrl
+    );
+
     res.status(200).json({
       success: true,
       message: 'Digital signature verified and approved successfully via OTP.',
-      data: signature,
+      data: responseData,
     });
   } catch (error) {
     next(error);
@@ -403,6 +419,13 @@ export const getDocumentSignatures = async (req, res, next) => {
 
       const formattedEntries = entries.map((entry) => {
         const obj = entry.toJSON();
+        if (obj.signatureId && obj.signatureId.signatureImageUrl) {
+          obj.signatureId.signatureImageUrl = toApiSignatureImageUrl(
+            documentId,
+            obj.signatureId.id || obj.signatureId._id,
+            obj.signatureId.signatureImageUrl
+          );
+        }
         return {
           position: obj.position,
           signatureId: obj.signatureId,
@@ -448,8 +471,20 @@ export const getDocumentSignatures = async (req, res, next) => {
       DocumentSignature.countDocuments(signatureFilter),
     ]);
 
+    const formattedSignatures = signatures.map((sig) => {
+      const obj = sig.toJSON();
+      if (obj.signatureImageUrl) {
+        obj.signatureImageUrl = toApiSignatureImageUrl(
+          documentId,
+          obj.id || obj._id,
+          obj.signatureImageUrl
+        );
+      }
+      return obj;
+    });
+
     return res.status(200).json(
-      formatPaginatedResponse({ total, page, pageSize, data: signatures })
+      formatPaginatedResponse({ total, page, pageSize, data: formattedSignatures })
     );
   } catch (error) {
     next(error);
@@ -738,11 +773,45 @@ export const deleteSignatureHistory = async (req, res, next) => {
   }
 };
 
+/**
+ * Stream signature stamp PNG via /api route so reverse proxies don't bypass Express CORS/auth.
+ * (GET /api/documents/:id/signatures/:sigId/image)
+ */
+export const getSignatureImage = async (req, res, next) => {
+  try {
+    const { id: documentId, sigId } = req.params;
+
+    if (!documentId || !isValidObjectId(documentId) || !sigId || !isValidObjectId(sigId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid document ID or signature ID format',
+      });
+    }
+
+    const baseUploadDir = path.resolve(process.cwd(), appConfig.uploadDir || 'uploads');
+    const filePath = path.join(baseUploadDir, 'uploaded-files', documentId, 'signatures', `${sigId}.png`);
+
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Signature image not found',
+      });
+    }
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return res.sendFile(filePath);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export default {
   requestSignature,
   verifySignatureOtp,
   reviewSignature,
   getDocumentSignatures,
+  getSignatureImage,
   addSignatureHistory,
   updateSignatureHistory,
   deleteSignatureHistory,

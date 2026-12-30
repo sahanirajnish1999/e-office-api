@@ -4,6 +4,7 @@ import {
   verifySignatureOtp,
   reviewSignature,
   getDocumentSignatures,
+  getSignatureImage,
   addSignatureHistory,
   updateSignatureHistory,
   deleteSignatureHistory,
@@ -38,5 +39,8 @@ router.patch(
 
 // 4. List all signatures for this document
 router.get('/', checkDocumentAccess('canView'), getDocumentSignatures);
+
+// 5. Stream signature stamp PNG via /api route (avoids static host CORS/preflight issues)
+router.get('/:sigId/image', checkDocumentAccess('canView'), getSignatureImage);
 
 export default router;
