@@ -3778,11 +3778,9 @@ const buildDocumentLogRoleMatch = async (user, requestedDepartmentId = null, req
 };
 
 /**
- * 18. Get Document Activity Logs (Role-Based Aggregation Pipeline)
- * - super_admin: views all logs for the file
- * - ministry_admin: views logs for the file within their ministry's departments
- * - department_admin: views only logs created by users of their department
- * - employee: views only their own logs
+ * 18. Get Document Activity Logs (Document-Scoped Aggregation Pipeline)
+ * Returns all non-private activity logs for an authorized document viewer.
+ * Parking actions (FILE_PARKED, PARKING_DUE_DATE_UPDATED, FILE_UNPARKED) remain private to the actor.
  */
 export const getDocumentLogs = async (req, res, next) => {
   try {
@@ -3796,25 +3794,12 @@ export const getDocumentLogs = async (req, res, next) => {
       });
     }
 
-    const roleScope = await buildDocumentLogRoleMatch(req.user);
-    if (roleScope.empty) {
-      return res.status(200).json(
-        formatPaginatedResponse({
-          total: 0,
-          page,
-          pageSize,
-          data: [],
-        })
-      );
-    }
-
     const rawUserId = req.user?.id || req.user?._id;
     const logUserId = isValidObjectId(rawUserId) ? new mongoose.Types.ObjectId(rawUserId) : null;
     const pipeline = [
       {
         $match: {
           fileId: new mongoose.Types.ObjectId(id),
-          ...roleScope.match,
         },
       },
       { $match: parkingLogVisibility(logUserId) },
@@ -3823,17 +3808,21 @@ export const getDocumentLogs = async (req, res, next) => {
     const actionFilter = buildDocumentActionFilter(req.query.action);
     if (actionFilter) pipeline.push({ $match: { action: actionFilter } });
 
+    const sortParam = (req.query.sort || req.query.sortBy || '').toLowerCase();
+    const sortOrder = sortParam === 'oldest' || sortParam === 'asc' ? 1 : -1;
+
     // Stage 3: Facet for single-query pagination + field projection (_id -> id)
     pipeline.push({
       $facet: {
         metadata: [{ $count: 'total' }],
         data: [
-          { $sort: { timestamp: -1 } },
+          { $sort: { timestamp: sortOrder, _id: sortOrder } },
           { $skip: skip },
           { $limit: pageSize },
           {
             $project: {
               _id: 0,
+              id: { $toString: '$_id' },
               fileId: 1,
               fileNumber: 1,
               userId: 1,
@@ -3856,14 +3845,15 @@ export const getDocumentLogs = async (req, res, next) => {
     const total = result?.metadata?.[0]?.total || 0;
     const logs = result?.data || [];
 
-    res.status(200).json(
-      formatPaginatedResponse({
+    res.status(200).json({
+      ...formatPaginatedResponse({
         total,
         page,
         pageSize,
         data: logs,
-      })
-    );
+      }),
+      sortOrder: sortOrder === 1 ? 'oldest' : 'newest',
+    });
   } catch (error) {
     next(error);
   }
@@ -4006,6 +3996,7 @@ export const getAllDocumentLogs = async (req, res, next) => {
             {
               $project: {
                 _id: 0,
+                id: { $toString: '$_id' },
                 fileId: 1,
                 fileNumber: 1,
                 userId: 1,
@@ -4833,7 +4824,7 @@ export const getUnifiedDocumentCounts = async (req, res, next) => {
 
 /**
  * Unified GET /api/documents/logs
- * - With ?documentId=<id>: per-document role-scoped audit logs
+ * - With ?documentId=<id>: full non-private audit logs for an authorized document viewer
  * - Without ?documentId: role-scoped audit logs (super_admin: global, ministry_admin: ministry, department_admin: department, employee: own)
  */
 export const getUnifiedDocumentLogs = async (req, res, next) => {
@@ -5089,15 +5080,14 @@ export const updateDocument = async (req, res, next) => {
       await DocumentFile.insertMany(filePayloads, { ordered: false });
     }
 
-    await DocumentLog.create({
+    await recordDocumentLog({
       fileId: updatedDoc._id,
       fileNumber: updatedDoc.fileNumber || '',
-      userId: req.user.id || req.user._id,
-      userName: req.user.name || req.user.email || 'Unknown',
-      userRole: req.user.role || 'user',
+      user: req.user,
       departmentId: updatedDoc.departmentId || req.user.departmentId || null,
       action: 'updated',
       details: `Document ${updatedDoc.fileNumber || updatedDoc._id} updated`,
+      req,
     });
 
     return res.status(200).json({

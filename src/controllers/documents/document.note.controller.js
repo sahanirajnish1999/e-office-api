@@ -8,6 +8,7 @@ import { isValidObjectId } from '../../utils/shared/validator.util.js';
 import { getPaginationParams, formatPaginatedResponse } from '../../utils/shared/pagination.util.js';
 import { resolveProfileImageValue } from '../../utils/users/user.util.js';
 import { deleteImage } from '../../utils/shared/file.util.js';
+import { recordDocumentLog } from '../../utils/documents/document.logger.js';
 
 const buildNoteSignatureImageUrl = (documentId, noteId, noteSignatureId) =>
   `/api/documents/${documentId}/notes/${noteId}/signatures/${noteSignatureId}/image`;
@@ -158,6 +159,15 @@ export const createDocumentNote = async (req, res, next) => {
       description: cleanDescription,
       requestedSigners: normalizedRequestedSigners,
       createdBy: req.user.id,
+    });
+
+    await recordDocumentLog({
+      fileId: documentId,
+      fileNumber: req.document?.fileNumber || '',
+      user: req.user,
+      action: 'NOTE_CREATED',
+      details: `Added note '${cleanTitle}' on page ${parsedNotePage}`,
+      req,
     });
 
     return res.status(201).json({
@@ -495,6 +505,15 @@ export const signDocumentNote = async (req, res, next) => {
       { $pull: { requestedSigners: { userId: req.user.id } } }
     );
 
+    await recordDocumentLog({
+      fileId: documentId,
+      fileNumber: req.document?.fileNumber || '',
+      user: req.user,
+      action: 'NOTE_SIGNED',
+      details: `Signed note ${noteId}`,
+      req,
+    });
+
     const responseData = {
       _id: noteSignature._id,
       noteId: noteSignature.noteId,
@@ -678,6 +697,15 @@ export const updateDocumentNoteRequestedSigners = async (req, res, next) => {
       });
     }
 
+    await recordDocumentLog({
+      fileId: documentId,
+      fileNumber: req.document?.fileNumber || '',
+      user: req.user,
+      action: 'NOTE_SIGNERS_UPDATED',
+      details: `Added ${newSigners.length} requested signer(s) to note ${noteId}`,
+      req,
+    });
+
     return res.status(200).json({
       success: true,
       message: 'Requested signers updated successfully',
@@ -711,7 +739,7 @@ export const deleteDocumentNote = async (req, res, next) => {
     }
 
     const note = await DocumentNote.findOne({ _id: noteId, documentId })
-      .select('_id createdBy isLocked')
+      .select('_id createdBy isLocked title notePage')
       .lean();
 
     if (!note) {
@@ -753,6 +781,15 @@ export const deleteDocumentNote = async (req, res, next) => {
         deleteImage(sig.signImagePath);
       }
     }
+
+    await recordDocumentLog({
+      fileId: documentId,
+      fileNumber: req.document?.fileNumber || '',
+      user: req.user,
+      action: 'NOTE_DELETED',
+      details: `Deleted note '${note.title || noteId}'${note.notePage ? ` on page ${note.notePage}` : ''}`,
+      req,
+    });
 
     return res.status(200).json({
       success: true,

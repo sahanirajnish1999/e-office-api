@@ -1,5 +1,6 @@
 import { createVolume } from '../../controllers/documents/document.volume.controller.js';
 import { createPart } from '../../controllers/documents/document.part.controller.js';
+import mongoose from 'mongoose';
 import { Router } from 'express';
 import {
   parkFile,
@@ -152,8 +153,29 @@ router.put(
 );
 router.get('/', checkPermission('canViewMyFiles'), getUnifiedDocuments);
 
+const authorizeDocumentLogsQuery = (req, res, next) => {
+  const { documentId } = req.query;
+  if (documentId === undefined || String(documentId).trim() === '') {
+    return next();
+  }
+
+  const trimmedDocumentId = String(documentId).trim();
+  if (!mongoose.Types.ObjectId.isValid(trimmedDocumentId)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid document ID format',
+    });
+  }
+
+  req.params.id = trimmedDocumentId;
+  return checkPermission('canViewMyFiles')(req, res, (permErr) => {
+    if (permErr) return next(permErr);
+    return checkDocumentAccess('canView')(req, res, next);
+  });
+};
+
 // 2. Document Details & Logs
-router.get('/logs', getUnifiedDocumentLogs);
+router.get('/logs', authorizeDocumentLogsQuery, getUnifiedDocumentLogs);
 router.get('/files/counts', getUnifiedDocumentCounts);
 router.get('/my-counts', checkPermission('canViewMyFiles'), getMyDocumentCounts);
 router.get('/alphabetical', checkPermission('canSearchFiles'), searchAndListDocumentsAlphabetical);
