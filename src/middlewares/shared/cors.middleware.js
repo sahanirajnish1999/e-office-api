@@ -18,8 +18,11 @@ export const isOriginAllowed = (origin) => {
     return true;
   }
 
-  // Vercel deployment preview / prod
-  if (/^https?:\/\/([a-zA-Z0-9-]+\.)*vercel\.app$/.test(cleanOrigin)) {
+  // Vercel & Netlify deployment preview / prod
+  if (
+    /^https?:\/\/([a-zA-Z0-9-]+\.)*vercel\.app$/.test(cleanOrigin) ||
+    /^https?:\/\/([a-zA-Z0-9-]+\.)*netlify\.app$/.test(cleanOrigin)
+  ) {
     return true;
   }
 
